@@ -20,10 +20,13 @@ def cli():
     parser.add_argument('--segments', type=parse_segments, help='0:90,160:280')
     parser.add_argument('--use-edits',action='store_true',help='Применить сохранённые в окне границы')
     parser.add_argument('--no-join', action='store_true')
+    parser.add_argument('--trim-only', action='store_true',help='Только убрать тишину с краёв')
     parser.add_argument('--force', action='store_true', help='Сохранить новую копию')
     parser.add_argument('--brief', action='store_true')
     parser.add_argument('--report', type=Path)
     a = parser.parse_args()
+    if a.trim_only and (a.segments is not None or a.choice!=1 or a.use_edits or a.action not in ('process','analyze')):
+        parser.error('--trim-only применяется отдельно от вариантов и ручных границ')
     if a.use_edits and (a.segments is not None or a.choice!=1 or a.action not in ('process','analyze')):
         parser.error('--use-edits доступен для process и analyze без --segments и --choice')
     if a.action == 'update':
@@ -46,7 +49,7 @@ def cli():
             parser.error('Для --output выберите каталог за пределами исходной папки')
         results = run(paths, jobs=a.jobs, root=a.path, output=a.output, target=a.target, choice=a.choice,
                       segments=a.segments, join=not a.no_join, preview=a.action=='analyze',force=a.force,
-                      use_edits=a.use_edits)
+                      use_edits=a.use_edits,trim_only=a.trim_only)
     if not paths:
         parser.error('Ничего не найдено')
     code = 0
@@ -82,7 +85,10 @@ def verify(path, inspect):
 
 
 if __name__ == '__main__':
-    if len(sys.argv)==1 or sys.argv[1]=='gui':
+    if sys.argv[1:2]==['--apply-release']:
+        from radio.update import finish
+        finish(sys.argv[2:] == ['restart'])
+    elif len(sys.argv)==1 or sys.argv[1]=='gui':
         from radio.gui import launch
         launch()
     else:

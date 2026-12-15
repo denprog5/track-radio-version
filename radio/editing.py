@@ -74,6 +74,8 @@ class Draft:
         self.undo = []
 
     def spans(self,report):
+        if report.get('trim_only') or ('output' in report and self.manual==report['key'][-1]['manual']):
+            return report['segments']
         return self.manual or report['alternatives'][0]['segments']
 
     def set(self,segments,remember=True):

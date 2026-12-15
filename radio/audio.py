@@ -49,6 +49,45 @@ _VERSION = re.compile(
 )
 _REMIX = re.compile(r'(?i)\b(?:remix|re-mix|rmx)\b')
 _GROUP = re.compile(r'\([^()]*\)|\[[^\[\]]*\]')
+_SHOW_SUFFIX = re.compile(r'\s*\|\|[^|]*\|\|\s*\d+\s*$')
+_CUE = re.compile(r'^(?:\d{1,2}:)?\d{1,2}:[0-5]\d\s+')
+_FILE_CUE = r'\d{1,2}[ .:][0-5]\d\s+'
+_SHOW_PREFIX = re.compile(
+    rf'^(?:(?:\S+\s+){{1,4}}?\d{{1,3}}\.\s+(?:{_FILE_CUE})?|'
+    rf'(?:\S+\s+){{1,4}}?{_FILE_CUE}|{_FILE_CUE}|\d{{1,3}}\.\s+)'
+)
+
+
+def track_identity(stem, tags):
+    """Prefer ID3 credits. A show's cue is a text label, never an audio cut."""
+    parts = re.split(r'\s+[-–—]\s+',stem,maxsplit=1)
+    if len(parts)==2:
+        parts[0] = _SHOW_PREFIX.sub('',parts[0],count=1).strip()
+    tagged = tags.get('title','')
+    title = _SHOW_SUFFIX.sub('',tagged).strip()
+    artist = _CUE.sub('',tags.get('artist','')).strip()
+    # Some tools put the entire display string into TIT2.
+    if title != tagged or _CUE.match(title):
+        title = _CUE.sub('',title)
+        pair = re.split(r'\s+[-–—]\s+',title,maxsplit=1)
+        if len(pair)==2 and (not artist or artist.casefold()==pair[0].casefold()):
+            artist,title = pair
+    if not artist and len(parts)==2:
+        artist = parts[0]
+    if artist:
+        tags['artist'] = artist
+    stem_title = _SHOW_SUFFIX.sub('',parts[-1]).strip()
+    title = clean_title(title or stem_title)
+    if not _REMIX.search(title):
+        # A tag may contain only the base title while the filename credits a remix.
+        original = clean_title(stem_title)
+        credit = next((m[0] for m in _GROUP.finditer(original) if _REMIX.search(m[0])),None)
+        if credit:
+            title += ' '+credit
+        elif original.casefold().startswith(title.casefold()+' ') and _REMIX.search(original):
+            title = original
+    tags['title'] = title
+    return tags
 
 
 def clean_title(title):
@@ -111,25 +150,16 @@ def metadata(path):
             field,_,value = line.partition('=')
             if field.lower() in ('artist','title','album','genre','date') and value.strip():
                 tags[field.lower()] = re.sub(r'\\([\\=;#])',r'\1',value.strip())
-    parts = re.split(r'\s+[-–—]\s+', path.stem, maxsplit=1)
-    if len(parts) == 2 and 'artist' not in tags:
-        tags['artist'] = parts[0].strip()
-    title = clean_title(tags.get('title') or parts[-1])
-    if not _REMIX.search(title):
-        # A tag may contain only the base title while the filename credits a remix.
-        stem = clean_title(parts[-1])
-        credit = next((m[0] for m in _GROUP.finditer(stem) if _REMIX.search(m[0])), None)
-        if credit:
-            title += ' ' + credit
-        elif stem.casefold().startswith(title.casefold()+' ') and _REMIX.search(stem):
-            title = stem
-    tags['title'] = title
-    return tags, picture
+    return track_identity(path.stem,tags), picture
 
 
 def filename(tags):
     name = ' - '.join(filter(None, (tags.get('artist'), tags['title'])))
-    return re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', name)[:156].rstrip(' .')
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+',' ',name)
+    name = ' '.join(name.split())[:156].rstrip(' .') or 'Track'
+    if re.match(r'(?i)^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)',name):
+        name = '_'+name
+    return name
 
 
 def tag(path, tags, picture):
@@ -145,9 +175,9 @@ def tag(path, tags, picture):
     data.save(path, v2_version=3)
 
 
-def fades(segments, active_end, decay_end):
+def fades(segments, active_end, decay_end, active_start=0):
     length = sum(b-a for a,b in segments)
-    fade_in = .16 if segments[0][0] > 0 else .008
+    fade_in = .16 if segments[0][0] > active_start+.001 else .008
     end = segments[-1][1]
     if end >= active_end-.001:
         fade_out = .12
@@ -187,15 +217,19 @@ def inspect(path, expected=None):
     if expected is not None and abs(info.info.length - expected) > .12:
         raise ValueError('Длина результата не совпадает с планом')
     _, log = ffmpeg('-xerror','-threads',1,'-i',path,'-map','0:a:0','-af',
-                    'silencedetect=n=-50dB:d=1.5,ebur128=peak=true:framelog=verbose','-f','null','-')
+                    'silencedetect=n=-50dB:d=0.15,ebur128=peak=true:framelog=verbose','-f','null','-')
     def metric(key):
         value = re.findall(key+r':\s+(-?\d+\.?\d*|-inf)', log)
         return float(value[-1]) if value and value[-1] != '-inf' else None
     loudness = metric('I')
     if loudness is None or loudness <= -69:
         raise ValueError('Выходной сигнал слишком тихий')
+    pauses = [(float(end)-float(size),float(end),float(size)) for end,size in
+              re.findall(r'silence_end: ([\d.]+)\s*\|\s*silence_duration: ([\d.]+)',log)]
     return dict(seconds=round(info.info.length,3), bitrate=round(info.info.bitrate,-3), lufs=loudness,
-                peak_dbtp=metric('Peak'), silence_at=[float(t) for t in re.findall(r'silence_start: ([\d.]+)',log)],
+                peak_dbtp=metric('Peak'), silence_at=[round(max(0,t),3) for t,_,size in pauses if size>=1.5],
+                leading_silence=round(pauses[0][2],3) if pauses and pauses[0][0]<.02 else 0.,
+                trailing_silence=round(pauses[-1][2],3) if pauses and info.info.length-pauses[-1][1]<.1 else 0.,
                 title=str(info.get('TIT2','')), artist=str(info.get('TPE1','')),
                 cover=bool(info.tags and info.tags.getall('APIC')),
                 sha256=hashlib.sha256(path.read_bytes()).hexdigest())

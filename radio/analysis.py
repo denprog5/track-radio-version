@@ -238,16 +238,32 @@ def decay_end(samples, start, end):
     return round(end-remove,4) if remove >= 1 else end
 
 
-def analyze(samples, target=210, join=True):
-    seconds = len(samples) / RATE
-    if seconds < 1:
-        raise ValueError("Слишком короткий сигнал")
+def audible_bounds(samples):
+    """Find sustained music in 10 ms frames. Keep short margins around attacks."""
     peak = float(np.max(np.abs(samples)))
     if not math.isfinite(peak) or peak < .0001:
         raise ValueError("Нет слышимого сигнала")
-    env = np.abs(samples[:len(samples)//HOP*HOP].reshape(-1, HOP)).max(1)
-    active = np.flatnonzero(env > peak * .003)
-    start, end = max(0., active[0]/FPS-.08), min(seconds, active[-1]/FPS+.25)
+    frames = samples[:len(samples)//HOP*HOP].reshape(-1,HOP)
+    env = np.abs(frames).max(1)
+    rms = np.sqrt(np.mean(frames**2,axis=1))
+    threshold = min(.00316,peak*.00316)
+    # A single click in several seconds of silence should not set the boundary.
+    present = rms >= threshold
+    reliable = np.convolve(present.astype(int),np.ones(5,dtype=int),mode='same') >= 3
+    active = np.flatnonzero(reliable & present)
+    if len(active)==0:
+        raise ValueError("Нет музыкального фрагмента")
+    start = max(0.,(int(active[0])-2)/FPS)
+    end = min(len(samples)/RATE,(int(active[-1])+5)/FPS)
+    return start,end,env
+
+
+def analyze(samples, target=210, join=True, trim_only=False):
+    seconds = len(samples) / RATE
+    if seconds < 1:
+        raise ValueError("Слишком короткий сигнал")
+    start,end,env = audible_bounds(samples)
+    peak = float(env.max())
     if end - start < 1:
         raise ValueError("Нет музыкального фрагмента")
     bands = spectrum(samples)
@@ -258,10 +274,15 @@ def analyze(samples, target=210, join=True):
     intro = drum_intro(bands,bpm,phase,start,end) if locked and end-start > 160 else start
     tail = decay_end(samples,start,end) if end-start > 160 else end
     structure = classify(bands,FPS,bpm,phase,confidence,start,end,intro,tail)
-    choices = plan(times, q, energy, sim, target, locked, join, structure, 60/bpm)
+    if trim_only:
+        if end-start > 300:
+            raise ValueError('После удаления тишины остаётся больше 5 минут. Выберите обычный монтаж')
+        choices = [dict(segments=[[start,end]],score=1.,coverage=1.)]
+    else:
+        choices = plan(times, q, energy, sim, target, locked, join, structure, 60/bpm)
     drum_end = next((r['start'] for r in structure if r['kind']=='drum_outro'),end)
     core = core_mask(q)
-    for choice in choices:
+    for choice in ([] if trim_only else choices):
         segments = choice['segments']
         spare = sum(b-a for a,b in segments)-160
         if 0 < intro-segments[0][0] <= spare and intro < segments[0][1]-1:
@@ -282,7 +303,8 @@ def analyze(samples, target=210, join=True):
                    for a,b in segments)
         choice['coverage'] = round(float(kept[core].sum()/np.diff(times)[core].sum()),3)
     wave = [int(100 * np.sqrt(part.mean()/peak)) for part in np.array_split(env, min(320, len(env)))]
-    return dict(duration=round(seconds, 4), active_end=round(end,4),
+    return dict(duration=round(seconds, 4), active_start=round(start,4), active_end=round(end,4),
+                trimmed_silence=dict(start=start,end=round(seconds-end,4)),
                 intro_end=round(intro,4), decay_end=round(tail,4), structure=structure,
                 bpm=bpm, beat_confidence=round(confidence, 3),
                 waveform=wave, sections=[dict(start=round(float(a), 3), end=round(float(b), 3),

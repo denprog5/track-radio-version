@@ -51,7 +51,7 @@ ROLES = {'main':('Основа','#a4abb4'), 'intro':('Вступление','#97
          'drum_outro':('Отбивка','#f5bd84'), 'breakdown':('Яма','#ac9afd'),
          'transition':('Переход','#d3acdb'), 'break':('Брейк','#79aaff'),
          'buildup':('Разгон','#ff987e'), 'drop':('Дроп',MINT)}
-REASONS = dict(clipped_drop='Срезан дроп',no_drop_kept='Дроп вне монтажа',
+REASONS = dict(edge_silence='Тишина на краю',clipped_drop='Срезан дроп',no_drop_kept='Дроп вне монтажа',
                short_source='Короткий оригинал',too_short='Слишком коротко',long_edit='Длинная версия',
                weak_beat='Нестабильный ритм',check_join='Проверить стык',missed_highlights='Часть пиков вне монтажа',
                strongest_omitted='Пик вне монтажа',weak_edges='Проверить края',
@@ -250,6 +250,7 @@ class Window(QMainWindow):
         self.busy = False
         self.queued = False
         self.closing = False
+        self.staged_update = None
         self.temp = tempfile.TemporaryDirectory()
         self.sound_id = 0
         self.player = QMediaPlayer(self)
@@ -288,6 +289,11 @@ class Window(QMainWindow):
         self.count = label('Очередь','heading')
         controls.addWidget(self.count)
         controls.addStretch()
+        self.trim = QCheckBox('Только тишина')
+        self.trim.setToolTip('Оставить всю музыку и паузы внутри трека · до 5:00')
+        self.trim.toggled.connect(self.reanalyze)
+        controls.addWidget(self.trim)
+        controls.addSpacing(10)
         self.join = QCheckBox('Умный стык')
         self.join.setChecked(True)
         self.join.setToolTip('Разрешить один стык между похожими фразами')
@@ -427,21 +433,36 @@ class Window(QMainWindow):
 
     def check_update(self, automatic=False):
         self.version.setEnabled(False)
+        def ready(stage):
+            self.staged_update = stage
+            self.version.setText('При выходе')
+            self.version.setToolTip('Обновление установится после закрытия окна')
+
+        def downloaded():
+            if self.staged_update is None:
+                self.version.setEnabled(True)
+                self.version.setText('v'+VERSION)
+            elif not self.paths and not self.busy and not self.tasks and not self.closing:
+                self.apply_update(True)
+
         def found(release):
             if release:
-                if QMessageBox.question(self,'Обновление',f"Установить {release['tag_name']} и перезапустить?") == QMessageBox.Yes:
-                    if self.busy:
-                        self.error('Дождитесь завершения обработки')
-                        return
-                    self.setEnabled(False)
-                    self.task(lambda:[update.install(release)],lambda _:self.quit_updated(),lambda:self.setEnabled(True))
+                self.version.setText('Обновление…')
+                self.task(lambda:[update.prepare(release)],ready,downloaded,automatic)
             elif not automatic:
                 self.status.setText('Установлена последняя версия')
-        self.task(lambda:[update.check()],found,lambda:self.version.setEnabled(True),automatic)
+        self.task(lambda:[update.check()],found,
+                  lambda:self.version.setEnabled(self.version.text()=='v'+VERSION),automatic)
 
-    def quit_updated(self):
-        self.stop_sound()
-        QApplication.quit()
+    def apply_update(self,restart):
+        try:
+            update.start_worker(self.staged_update,restart)
+        except OSError as exc:
+            self.error(str(exc))
+            return
+        self.staged_update = None
+        if restart:
+            self.close()
 
     def dragEnterEvent(self, e):
         if e.mimeData().hasUrls() and not self.busy:
@@ -506,11 +527,13 @@ class Window(QMainWindow):
 
     def lock(self, mode):
         self.busy = mode
-        for widget in (self.open_file,self.open_dir,self.home_button,self.join,self.target):
+        for widget in (self.open_file,self.open_dir,self.home_button,self.trim):
             widget.setEnabled(not mode)
+        for widget in (self.join,self.target):
+            widget.setEnabled(not mode and not self.trim.isChecked())
         self.go.setEnabled(bool(self.paths) and mode!='search')
         self.go.setText('Остановить' if mode=='export' else 'Сделать радио')
-        self.wave.editable = mode not in ('export','search')
+        self.wave.editable = mode not in ('export','search') and not self.trim.isChecked()
         self.variant.setEnabled(self.wave.editable)
         self.apply.setEnabled(not mode and 'segments' in self.current())
         for widget in (self.mark_in,self.mark_out,self.reset,self.undo):
@@ -552,6 +575,7 @@ class Window(QMainWindow):
     def start_work(self, paths, preview):
         self.stop.clear()
         target,join = self.target.currentData(),self.join.isChecked()
+        trim_only = self.trim.isChecked()
         self.progress.setRange(0,len(paths))
         self.progress.setValue(0)
         self.status.setText('Анализ…' if preview else 'Экспорт…')
@@ -559,7 +583,7 @@ class Window(QMainWindow):
         if not preview:
             for path in paths:
                 i = self.index[path]
-                overrides[path] = dict(segments=self.drafts[i].manual,prepared=self.rows[i])
+                overrides[path] = dict(segments=None if trim_only else self.drafts[i].manual,prepared=self.rows[i])
         def done():
             self.lock(False)
             errors = sum(r['status']=='error' for r in self.rows.values())
@@ -573,7 +597,7 @@ class Window(QMainWindow):
                 self.queued = False
                 self.start_batch()
         self.task(lambda:run(paths,stop=self.stop,preview=preview,target=target,
-                             join=join,per_file=overrides),self.received,done)
+                             join=join,trim_only=trim_only,per_file=overrides),self.received,done)
 
     def received(self,r):
         i = self.index[Path(r['source'])]
@@ -583,6 +607,7 @@ class Window(QMainWindow):
                 self.drafts[i] = Draft(r,self.settings)
             self.table.item(i,1).setText(str(r['bpm']))
             self.table.item(i,2).setText(stamp(r['duration']))
+            self.table.item(i,0).setText(' - '.join(filter(None,(r['tags'].get('artist'),r['tags']['title']))))
         self.refresh_row(i)
         self.progress.setValue(self.progress.value()+1)
         if self.table.currentRow()<0:
@@ -601,7 +626,7 @@ class Window(QMainWindow):
             self.table.item(i,3).setText(stamp(sum(b-a for a,b in spans)))
             if saved:
                 status,color = ('Прослушать',GOLD) if r['warnings'] else ('Готово',MINT)
-            elif self.drafts[i].manual:
+            elif self.drafts[i].manual and not r['trim_only']:
                 status,color = 'Вручную','#b9acff'
             elif r['warnings']:
                 status,color = 'Проверить',GOLD
@@ -642,9 +667,10 @@ class Window(QMainWindow):
         self.variant.clear()
         index = -1
         for i,c in enumerate(r['alternatives']):
-            length = sum(b-a for a,b in c['segments'])
+            variant = spans if i==0 and draft.manual is None else c['segments']
+            length = sum(b-a for a,b in variant)
             self.variant.addItem(f'Вариант {i+1}  ·  {stamp(length)}   ▾')
-            if c['segments']==spans:
+            if variant==spans:
                 index = i
         if index==-1:
             self.variant.addItem('Вручную   ▾')
@@ -803,7 +829,7 @@ class Window(QMainWindow):
         self.play_state()
         dest = Path(self.temp.name)/f'{token}.mp3'
         def decode():
-            envelope = fades(spans,r['active_end'],r['decay_end'])
+            envelope = fades(spans,r['active_end'],r['decay_end'],r['active_start'])
             render(r['source'],dest,spans,envelope,r['source_gain_db'])
             yield dest
         def ready(path):
@@ -830,6 +856,8 @@ class Window(QMainWindow):
             QTimer.singleShot(500,self.close)
         else:
             self.temp.cleanup()
+            if self.staged_update:
+                self.apply_update(False)
             e.accept()
 
 

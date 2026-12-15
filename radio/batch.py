@@ -77,6 +77,8 @@ def warnings(report):
         result.append('missing_artist')
     if qc.get('silence_at'):
         result.append('silence')
+    if qc.get('leading_silence') or qc.get('trailing_silence'):
+        result.append('edge_silence')
     if (qc.get('peak_dbtp') or 0) > 0:
         result.append('peak_over_0')
     if qc.get('lufs', -14) < -20:
@@ -122,7 +124,7 @@ def save_report(report):
 
 
 def process(path, output=None, target=210, choice=1, segments=None, join=True,
-            preview=False, force=False, prepared=None, use_edits=False):
+            preview=False, force=False, prepared=None, use_edits=False,trim_only=False):
     started = perf_counter()
     path = Path(path).resolve(strict=True)
     if not 160 <= target <= 300 or not 1 <= choice <= 5:
@@ -136,7 +138,9 @@ def process(path, output=None, target=210, choice=1, segments=None, join=True,
         from .editing import saved_edit
         segments = saved_edit(QSettings('TrackRadioVersion','Editor'),
                               [str(path),stat.st_size,stat.st_mtime_ns],float('inf'))
-    options = dict(target=target, choice=choice, manual=segments, join=join)
+    if trim_only and (segments is not None or choice!=1 or use_edits):
+        raise ValueError('В режиме удаления тишины нельзя задать другой монтаж')
+    options = dict(target=target, choice=choice, manual=segments, join=join,trim_only=trim_only)
     key = [VERSION, str(path), stat.st_size, stat.st_mtime_ns, options]
     if prepared and prepared['key'][:4] != key[:4]:
         raise ValueError('Оригинал изменился. Откройте его заново')
@@ -158,14 +162,14 @@ def process(path, output=None, target=210, choice=1, segments=None, join=True,
                         return dict(old, cached=True, elapsed=round(perf_counter()-started,3))
                 except (ValueError, KeyError, TypeError):
                     pass
-    if prepared and all(prepared['key'][-1][k]==options[k] for k in ('target','join')):
-        fields = ('duration','active_end','intro_end','decay_end','structure','bpm',
+    if prepared and all(prepared['key'][-1][k]==options[k] for k in ('target','join','trim_only')):
+        fields = ('duration','active_start','active_end','trimmed_silence','intro_end','decay_end','structure','bpm',
                   'beat_confidence','waveform','sections','alternatives')
         report = {k:prepared[k] for k in fields}
         gain = prepared['source_gain_db']
     else:
         samples, gain = read_source(path)
-        report = analyze(samples, target, join)
+        report = analyze(samples, target, join,trim_only)
         del samples
     report['source_gain_db'] = gain
     if segments is None:
@@ -174,14 +178,19 @@ def process(path, output=None, target=210, choice=1, segments=None, join=True,
         candidate = report['alternatives'][choice-1]
         segments, coverage = candidate['segments'], candidate['coverage']
     else:
+        validate(segments,report['duration'])
+        segments = [[max(a,report['active_start']),min(b,report['active_end'])] for a,b in segments
+                    if a < report['active_end'] and b > report['active_start']]
+        if not segments:
+            raise ValueError('В выбранном диапазоне только тишина')
         peaks = sorted(report['sections'], key=lambda x:x['interest'], reverse=True)
         peaks = peaks[:max(1, math.ceil(len(peaks)/4))]
         coverage = round(sum(any(a <= (s['start']+s['end'])/2 <= b for a,b in segments)
                              for s in peaks)/len(peaks),3)
     length = validate(segments, report['duration'])
-    report['fades'] = fades(segments,report['active_end'],report['decay_end'])
+    report['fades'] = fades(segments,report['active_end'],report['decay_end'],report['active_start'])
     report.update(key=key, source=str(path), tags=tags, segments=segments, coverage=coverage,
-                  manual=options['manual'] is not None,
+                  manual=options['manual'] is not None,trim_only=trim_only,
                   length=round(length,3), cached=False, version=VERSION,
                   audit=audit(report['sections'],segments))
     report['audit'].update(audit_structure(report['structure'],segments))
@@ -190,15 +199,41 @@ def process(path, output=None, target=210, choice=1, segments=None, join=True,
         with NamedTemporaryFile(dir=folder, prefix='.radio-', suffix='.mp3', delete=False) as f:
             tmp = Path(f.name)
         try:
-            for attempt in range(2):
+            for attempt in range(3):
                 render(path, tmp, segments, report['fades'], gain)
                 tag(tmp, tags, picture)
                 report['qc'] = inspect(tmp, length)
                 report['gain_db'] = gain
                 peak = report['qc']['peak_dbtp']
-                if peak is None or peak <= -.5:
+                if attempt==2:
                     break
-                gain = round(gain - peak - 1.2, 2)
+                retry = False
+                if peak is not None and peak > -.5:
+                    gain = round(gain - peak - 1.2, 2)
+                    retry = True
+                # Gain and fades may push a quiet tail below the air threshold.
+                # Correct once from the source, without trimming internal pauses.
+                qc = report['qc']
+                if 'edge_correction' not in report and (qc['leading_silence'] or qc['trailing_silence']):
+                    left = max(0.,qc['leading_silence']-.02)
+                    right = max(0.,qc['trailing_silence']-.02)
+                    trimmed = [pair.copy() for pair in segments]
+                    trimmed[0][0] += left
+                    trimmed[-1][1] -= right
+                    if all(b-a>=.5 for a,b in trimmed):
+                        segments = trimmed
+                        length = validate(segments,report['duration'])
+                        report.update(segments=segments,length=round(length,3),
+                                      edge_correction=dict(start=left,end=right),
+                                      audit=audit(report['sections'],segments))
+                        report['audit'].update(audit_structure(report['structure'],segments))
+                        if left:
+                            report['fades']['in_seconds'] = .008
+                        if right:
+                            report['fades']['out_seconds'] = .04
+                        retry = True
+                if not retry:
+                    break
             if path.stat().st_mtime_ns != stat.st_mtime_ns:
                 raise ValueError('Источник изменился во время обработки')
             for dest in destinations():

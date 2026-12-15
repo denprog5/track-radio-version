@@ -172,3 +172,41 @@ class Editing(unittest.TestCase):
         w.reanalyze()
         self.wait(lambda:not w.tasks)
         self.assertIsNone(w.draft().manual)
+
+    def test_silence_mode_does_not_destroy_manual_edits(self):
+        self.track('Band - Test.wav')
+        w = self.open()
+        w.edit([[2,7]])
+        w.trim.click()
+        self.wait(lambda:not w.tasks)
+        self.assertFalse(w.wave.editable)
+        self.assertEqual(w.wave.report['segments'],[[0.,10.]])
+        w.go.click()
+        self.wait(lambda:not w.tasks)
+        self.assertEqual(w.current()['segments'],[[0.,10.]])
+        w.trim.click()
+        self.wait(lambda:not w.tasks)
+        self.assertEqual(w.wave.report['segments'],[[2,7]])
+
+    def test_automatic_update_waits_for_loaded_tracks(self):
+        self.track('Band - Test.wav')
+        w = self.open()
+        with patch('radio.gui.update.check',return_value={'tag_name':'v9.0.0'}), \
+                patch('radio.gui.update.prepare',return_value=self.root), \
+                patch('radio.gui.update.start_worker') as start:
+            w.check_update(True)
+            self.wait(lambda:not w.tasks)
+            start.assert_not_called()
+            self.assertEqual(w.staged_update,self.root)
+            w.close()
+            start.assert_called_once_with(self.root,False)
+
+    def test_automatic_update_restarts_idle_window(self):
+        w = Window(self.settings)
+        self.addCleanup(w.close)
+        with patch('radio.gui.update.check',return_value={'tag_name':'v9.0.0'}), \
+                patch('radio.gui.update.prepare',return_value=self.root), \
+                patch('radio.gui.update.start_worker') as start:
+            w.check_update(True)
+            self.wait(lambda:not w.tasks)
+            start.assert_called_once_with(self.root,True)
