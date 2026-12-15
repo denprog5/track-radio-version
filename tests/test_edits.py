@@ -148,6 +148,27 @@ class Editing(unittest.TestCase):
         self.assertFalse((self.root/'Radio').exists())
         w.stop_sound()
 
+    def test_play_starts_at_the_radio_edit(self):
+        self.track('Band - Player.wav')
+        self.track('Band - Second.wav')
+        w = self.open()
+        w.edit([[4,9]])
+        self.assertEqual(w.cursor_seconds,4)
+        w.edit([[3,9]])
+        w.play.click()
+        self.wait(lambda:w.player.isPlaying())
+        self.assertAlmostEqual(w.player.position(),3000,delta=250)
+        w.media_ready(QMediaPlayer.MediaStatus.EndOfMedia)
+        self.assertEqual(w.cursor_seconds,3)
+        w.stop_sound()
+        w.seek(6)
+        w.edit([[2,9]])
+        self.assertEqual(w.cursor_seconds,6)
+        w.table.selectRow(1)
+        w.table.selectRow(0)
+        self.assertEqual(w.cursor_seconds,2)
+        w.stop_sound()
+
     def test_home_folder_is_shared_by_both_pickers(self):
         w = Window(self.settings)
         with patch('radio.gui.QFileDialog.getExistingDirectory',return_value=str(self.root)):

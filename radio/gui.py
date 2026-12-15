@@ -416,6 +416,7 @@ class Window(QMainWindow):
         self.preview_path = None
         self.rendering = False
         self.cursor_seconds = 0.
+        self.placed = False  # The user has chosen the cursor position.
         main = QWidget()
         main.setObjectName('main')
         main.setFocusPolicy(Qt.ClickFocus)
@@ -995,6 +996,7 @@ class Window(QMainWindow):
         self.wave.drag = None
         self.wave.cursor = None
         self.cursor_seconds = 0.
+        self.placed = False
         self.clock.setText('0:00.0')
         r = self.current()
         row = self.table.currentRow()
@@ -1018,6 +1020,7 @@ class Window(QMainWindow):
         draft = self.draft()
         spans = draft.spans(r)
         self.wave.report = dict(r,segments=spans)
+        self.rest()
         self.wave.update()
         self.variant.blockSignals(True)
         self.variant.clear()
@@ -1116,9 +1119,16 @@ class Window(QMainWindow):
         self.wave.cursor = self.cursor_seconds/self.current()['duration']
         self.wave.update()
 
+    def rest(self):
+        """Wait at the start of the radio edit until the user picks another place."""
+        if (not self.placed and self.pending_play is None and not self.rendering
+                and self.player.playbackState()==QMediaPlayer.PlaybackState.StoppedState):
+            self.place(self.draft().spans(self.current())[0][0])
+
     def seek(self,t):
         if 'segments' not in self.current():
             return
+        self.placed = True
         self.place(t)
         position = self.cursor_seconds
         playing = self.player.isPlaying() or self.pending_play is not None
@@ -1154,7 +1164,8 @@ class Window(QMainWindow):
         elif status==QMediaPlayer.MediaStatus.EndOfMedia:
             self.playing_edit = None
             if 'segments' in self.current():
-                self.place(0)
+                self.placed = False
+                self.place(self.draft().spans(self.current())[0][0])
         self.play_state()
 
     def media_error(self,code,description):
