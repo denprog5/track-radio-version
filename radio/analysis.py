@@ -1,11 +1,13 @@
 """Score sections on an approximate musical grid. All times are source seconds."""
 import math
 import numpy as np
+from .phrases import analyse, snap
 from .structure import classify, priorities
 
 RATE = 8000
 FPS = 100
 HOP = RATE // FPS
+LEAD = .04  # A cut opens just before the beat, so the fade-in spares its attack.
 
 
 def scale(x):
@@ -65,23 +67,9 @@ def rhythm(bands):
     return float(bpm), (offset + 3) / FPS, confidence
 
 
-def grid(bands, bpm, phase, start, end, locked):
-    beat = 60 / bpm
-    step = (32 * beat) if locked else 10.
-    if not locked:
-        phase = start
-    else:
-        # Estimate phrase phase from the changes across adjacent two-beat windows.
-        t = np.arange(phase, end, beat)
-        i = np.clip(np.rint(t * FPS).astype(int) - 3, 0, len(bands))
-        k = round(2 * beat * FPS)
-        sums = np.vstack([np.zeros((1, bands.shape[1])), np.cumsum(np.log1p(bands), axis=0, dtype='d')])
-        delta = np.linalg.norm(2*sums[i] - sums[np.maximum(i-k, 0)] -
-                               sums[np.minimum(i+k, len(bands))], axis=1)
-        delta[(t < start + beat*2) | (t > end - beat*2)] = 0
-        weights = np.bincount(np.arange(len(t)) % 32, weights=delta, minlength=32)
-        phase += beat * int(np.argmax(weights + .55 * np.roll(weights, 16)))
-    points = np.arange(phase, end, step)
+def even_grid(start, end, step=10.):
+    """Plain steps for music without a reliable beat."""
+    points = np.arange(start, end, step)
     return np.r_[start, points[(points > start + .35*step) & (points < end - .35*step)], end]
 
 
@@ -107,13 +95,23 @@ def core_mask(q):
 
 def in_breakdown(position, structure):
     t = round(float(position),4)
-    return any(s['kind']=='breakdown' and s['start'] < t < s['end'] for s in structure)
+    return any(s['kind'] in ('breakdown','transition','buildup') and s['start'] < t < s['end']
+               for s in structure)
 
 
-def plan(times, q, target, structure, beat):
+def section_strength(times, strength, structure, beat):
+    """A border between two long sections is a good cut even when it is gradual."""
+    strength = strength.copy()
+    for left,right in zip(structure,structure[1:]):
+        if min(left['end']-left['start'],right['end']-right['start']) > 15*beat:
+            strength[np.abs(times-right['start']) < .5*beat] = 1.
+    return strength
+
+
+def plan(times, q, target, structure, beat, strength=None):
     count = len(q)
     total = times[-1] - times[0]
-    if total <= min(240, target + 12):
+    if total <= min(240, target + 30):
         return [dict(segments=[[float(times[0]), float(times[-1])]], score=1., coverage=1.)]
     duration = np.diff(times)
     core = core_mask(q)
@@ -125,7 +123,7 @@ def plan(times, q, target, structure, beat):
     # Keep a continuous source range. Apply the exclusion before ranking so
     # even the optional near-target choice cannot start halfway through a lull.
     earliest = np.searchsorted(times,times+160)
-    latest = np.searchsorted(times,times+300,side='right')
+    latest = np.searchsorted(times,times+300-LEAD,side='right')
     for a in range(count):
         if in_breakdown(times[a],structure):
             continue
@@ -143,9 +141,12 @@ def plan(times, q, target, structure, beat):
     miss = np.abs(length - target)
     # Length is a tie-breaker within a musical phrase. Penalise excess
     # beyond 4:40 steeply, independent of the requested target.
-    penalty = .00055*miss + .00045*np.maximum(0,miss-30) + .008*np.maximum(0,length-280)
+    penalty = .00055*miss + .0008*np.maximum(0,miss-30) + .008*np.maximum(0,length-280)
     value,entry,exit_cost = priorities(times,structure,beat)
     penalty += entry[a]+exit_cost[b]
+    if strength is not None:
+        # Cutting at a line without a change sounds like the middle of a section.
+        penalty += .16*(1-strength[a])+.12*(1-strength[b])
     form = value[b]-value[a]
     score = avg*.52 + coverage*.57 + kept*.09 + intro + outro + form - penalty
     valid = np.flatnonzero((length>=160) & (length<=300))
@@ -256,40 +257,57 @@ def analyze(samples, target=210, trim_only=False):
     bands = spectrum(samples)
     bpm, phase, confidence = rhythm(bands)
     locked = confidence >= .38
-    times = grid(bands, bpm, phase, start, end, locked)
+    beat = 60/bpm
+    phrases = strength = None
+    if locked and end-start >= 20*beat:
+        phrases = analyse(bands,FPS,bpm,phase,start,end)
+        times = np.r_[start,phrases['times'],end]
+        strength = np.r_[1.,phrases['strength'],1.]
+    else:
+        times = even_grid(start,end)
     q = describe(bands, times)
     intro = drum_intro(bands,bpm,phase,start,end) if locked and end-start > 160 else start
     tail = decay_end(samples,start,end) if end-start > 160 else end
     structure = classify(bands,FPS,bpm,phase,confidence,start,end,intro,tail)
+    if phrases:
+        structure = snap(structure,phrases,beat)
+        strength = section_strength(times,strength,structure,beat)
+        near = phrases['times'][np.abs(phrases['times']-intro) < 1.5*beat]
+        if intro > start and len(near):
+            intro = float(near[np.argmin(np.abs(near-intro))])
+        intro = max(intro,phrases['intro'])
     if trim_only:
         if end-start > 300:
             raise ValueError('После удаления тишины остаётся больше 5 минут. Выберите обычный монтаж')
         choices = [dict(segments=[[start,end]],score=1.,coverage=1.)]
     else:
-        choices = plan(times,q,target,structure,60/bpm)
+        choices = plan(times,q,target,structure,beat,strength)
     drum_end = next((r['start'] for r in structure if r['kind']=='drum_outro'),end)
     core = core_mask(q)
     for choice in ([] if trim_only else choices):
         segments = choice['segments']
         spare = sum(b-a for a,b in segments)-160
+        lull = any(r['kind'] in ('breakdown','transition') and abs(r['start']-intro) < beat
+                   for r in structure)
         if (0 < intro-segments[0][0] <= spare and intro < segments[0][1]-1
-                and not in_breakdown(intro,structure)):
+                and not lull and not in_breakdown(intro,structure)):
             spare -= intro-segments[0][0]
             segments[0][0] = intro
         # A short edit may not have enough spare time for the whole outro.
-        # Remove whole bars only, keeping at least 160 s of the original.
-        if segments[-1][1] > drum_end and spare > 0:
-            bar = 240/bpm
-            trim = min(segments[-1][1]-drum_end,math.floor(spare/bar)*bar)
-            if trim > .1 and segments[-1][1]-trim > segments[-1][0]+1:
-                segments[-1][1] = round(segments[-1][1]-trim,4)
-                spare -= trim
+        # Stop at the earliest phrase line that keeps 160 s of the original.
+        stops = times[(times >= drum_end-.01) & (times < segments[-1][1]-.1)
+                      & (times >= segments[-1][1]-spare)]
+        if len(stops):
+            spare -= segments[-1][1]-stops[0]
+            segments[-1][1] = round(float(stops[0]),4)
         if 0 < segments[-1][1]-tail <= spare and tail > segments[-1][0]+1:
             segments[-1][1] = tail
         # Recompute after edge adjustments, including fractional phrase overlaps.
         kept = sum(np.maximum(0,np.minimum(times[1:],b)-np.maximum(times[:-1],a))
                    for a,b in segments)
         choice['coverage'] = round(float(kept[core].sum()/np.diff(times)[core].sum()),3)
+        if segments[0][0] > start+LEAD:
+            segments[0][0] = round(segments[0][0]-LEAD,4)
     # Edge adjustments can turn neighbouring candidates into the same cut.
     choices = [c for i,c in enumerate(choices)
                if all(c['segments']!=other['segments'] for other in choices[:i])]

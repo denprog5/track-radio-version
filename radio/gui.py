@@ -90,8 +90,8 @@ ROLES = {'main':('Основа','#8fb5aa'), 'intro':('Вступление','#7f
          'drum_outro':('Отбивка','#e3b07a'), 'breakdown':('Яма','#a793ff'),
          'transition':('Переход','#dba8e0'), 'break':('Брейк','#74a9ff'),
          'buildup':('Разгон','#ff8a6e'), 'drop':('Дроп',MINT)}
-REASONS = dict(edge_silence='Тишина на краю',clipped_drop='Срезан дроп',no_drop_kept='Дроп вне монтажа',
-               short_source='Короткий оригинал',too_short='Слишком коротко',long_edit='Длинная версия',
+REASONS = dict(damaged_source='Оригинал повреждён',edge_silence='Тишина на краю',clipped_drop='Срезан дроп',no_drop_kept='Дроп вне монтажа',
+               long_edit='Длинная версия',
                weak_beat='Нестабильный ритм',missed_highlights='Часть пиков вне монтажа',
                strongest_omitted='Пик вне монтажа',weak_edges='Проверить края',
                missing_artist='Нет исполнителя',silence='Есть пауза',peak_over_0='Пик выше 0 dBTP',low_level='Низкий уровень')
@@ -1049,7 +1049,7 @@ class Window(QMainWindow):
         length = b-a
         self.info.setText(f'{precise(a)} – {precise(b)}')
         self.length.setText(precise(length))
-        self.length.setStyleSheet('color: '+(GOLD if length>280 or length<160 else MINT))
+        self.length.setStyleSheet('color: '+(GOLD if length>280 else MINT))
 
     def set_snap(self,checked):
         self.wave.snap = checked

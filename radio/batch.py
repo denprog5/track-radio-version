@@ -57,8 +57,8 @@ def warnings(report):
     result = []
     qc = report.get('qc', {})
     length = report['length']
-    if length < 159.99:
-        result.append('short_source' if report['duration'] < 160 else 'too_short')
+    if report.get('damaged_at') is not None:
+        result.append('damaged_source')
     if length > 280:
         result.append('long_edit')
     if report['duration']-length > 5 and report['beat_confidence'] < .38:
@@ -164,13 +164,14 @@ def process(path, output=None, target=210, choice=1, segments=None,
                     pass
     if prepared and all(prepared['key'][-1][k]==options[k] for k in ('target','trim_only')):
         fields = ('duration','active_start','active_end','trimmed_silence','intro_end','decay_end','structure','bpm',
-                  'beat_confidence','waveform','sections','alternatives')
+                  'beat_confidence','waveform','sections','alternatives','damaged_at')
         report = {k:prepared[k] for k in fields}
         gain = prepared['source_gain_db']
     else:
-        samples, gain = read_source(path)
+        samples, gain, damaged_at = read_source(path)
         report = analyze(samples, target, trim_only=trim_only)
         del samples
+        report['damaged_at'] = damaged_at
     report['source_gain_db'] = gain
     if segments is None:
         if choice > len(report['alternatives']):

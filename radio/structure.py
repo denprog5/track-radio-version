@@ -223,8 +223,14 @@ def priorities(times, structure, beat):
     for row in structure:
         a,b = row['start'],row['end']
         kind = row['kind']
+        if kind in ('breakdown','transition') and b < times[-1]-beat:
+            # A lull opens an edit weakly and must not be left without its return.
+            starts[(times > a-8*beat) & (times < a+beat)] += .08
+            stops[(times > a+beat) & (times <= b+beat)] += .14
         if kind in ('drum_intro','drum_outro'):
             reward -= np.clip(times-a,0,b-a) * (.009*row['confidence'])
+        if kind in ('intro','outro') and b-a > 24*beat:
+            reward -= np.clip(times-a,0,b-a) * .002
         if kind == 'buildup':
             # Never prefer the end of a build without its resolution.
             stops[(times > a+beat) & (times <= b+beat)] += .14

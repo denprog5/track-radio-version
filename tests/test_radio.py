@@ -61,14 +61,14 @@ class Analysis(unittest.TestCase):
         self.assertTrue(190 <= b <= 193)
         self.assertGreaterEqual(b-a,160)
         self.assertEqual(fades([[a,b]],report['active_end'], report['decay_end']),
-                         dict(in_seconds=.16,out_seconds=1.2))
+                         dict(in_seconds=.04,out_seconds=1.2))
 
     def test_protect_musical_edges(self):
         bands = np.ones((20000,12),'f')
         self.assertEqual(drum_intro(bands,120,0,0,200),0)
         values = np.repeat([1.]*10+[.25]*18+[.15,.09,.04,.02,.008,.003,.001,.0005],RATE//2)
         self.assertEqual(decay_end(values,0,18),18)
-        self.assertEqual(fades([[5,200]],250,250),dict(in_seconds=.16,out_seconds=2.2))
+        self.assertEqual(fades([[5,200]],250,250),dict(in_seconds=.04,out_seconds=2.2))
         self.assertEqual(fades([[0,250]],250,250),dict(in_seconds=.008,out_seconds=.12))
 
     def test_weak_rhythm(self):
@@ -106,7 +106,7 @@ class IO(unittest.TestCase):
             with self.subTest(ext=ext):
                 path = self.create(ext)
                 report = process(path)
-                self.assertIn('short_source', report['warnings'])
+                self.assertEqual(report['warnings'],['low_level'])  # Nothing about its length.
                 self.assertAlmostEqual(report['length'],6,delta=.2)
                 self.assertEqual(report['qc']['bitrate'],320000)
                 if ext in ('wav','flac','mp3','m4a','ogg','opus'):
@@ -191,8 +191,39 @@ class IO(unittest.TestCase):
         bad.write_bytes(b'bad')
         good = self.create('flac')
         reports = list(run([bad,good],jobs=2,preview=True))
-        self.assertEqual({r['status'] for r in reports},{'review','error'})
+        self.assertEqual({r['status'] for r in reports},{'ok','error'})
         self.assertFalse((self.root/'Radio').exists())
+
+    def test_trailing_tag_is_not_damage(self):
+        path = self.create('mp3')
+        clean = process(path,preview=True)
+        # FFmpeg hands a Lyrics3 block to the decoder as a broken frame.
+        lyrics = b'LYRICSBEGININD0000200ETT00005Songs'
+        with path.open('ab') as f:
+            f.write(lyrics+b'%06dLYRICS200TAG' % len(lyrics)+b'\0'*125)
+        with self.assertRaises(ValueError):
+            ffmpeg('-xerror','-i',path,'-f','null','-')
+        report = process(path)
+        self.assertIsNone(report['damaged_at'])
+        self.assertNotIn('damaged_source',report['warnings'])
+        self.assertAlmostEqual(report['duration'],clean['duration'],delta=.1)
+
+    def test_damage_inside_music(self):
+        path = self.create('mp3')
+        data = bytearray(path.read_bytes())
+        middle = len(data)//2
+        data[middle:middle+400] = b'\xa5'*400
+        path.write_bytes(data)
+        report = process(path)
+        self.assertAlmostEqual(report['damaged_at'],3,delta=.5)
+        self.assertIn('damaged_source',report['warnings'])
+        self.assertEqual(report['status'],'review')
+        for start in range(2000,len(data)-400,900):
+            data[start:start+300] = b'\xa5'*300
+        path.write_bytes(data)
+        with self.assertRaisesRegex(ValueError,'повреждён') as error:
+            process(path)
+        self.assertNotIn('Conversion failed',str(error.exception))
 
     def test_update_digests(self):
         path = self.root/'test.zip'

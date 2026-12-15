@@ -14,6 +14,7 @@ from .analysis import RATE
 
 FORMATS = set(".mp3 .wav .wave .flac .aac .m4a .m4b .ogg .oga .opus .wma .aif .aiff .alac .ape .wv .mp4 .mka .ac3 .webm .caf".split())
 MAX_SECONDS = 3600
+MAX_DAMAGE = .05  # Share of undecodable frames that still leaves a usable track.
 
 
 def ffmpeg(*args):
@@ -27,25 +28,48 @@ def ffmpeg(*args):
                             timeout=900)
     log = result.stderr.decode('utf-8', 'replace')
     if result.returncode:
-        raise ValueError(log.strip()[-600:] or "Ошибка FFmpeg")
+        error = ValueError(log.strip()[-600:] or "Ошибка FFmpeg")
+        error.output = result.stdout
+        raise error
     return result.stdout, log
 
 
 def read_source(path):
+    """Return samples, gain and the time of the first damage inside the music."""
+    def decode(*options):
+        return ffmpeg(*options,'-threads',1,'-i',path,'-map','0:a:0',
+                      '-t',MAX_SECONDS+1,'-af','ebur128=peak=sample:framelog=verbose',
+                      '-ac',1,'-ar',RATE,'-f','f32le','-')
+    intact = None
     try:
-        raw, log = ffmpeg('-xerror','-threads',1,'-i',path,'-map','0:a:0',
-                        '-t',MAX_SECONDS+1,'-af','ebur128=peak=sample:framelog=verbose',
-                        '-ac',1,'-ar',RATE,'-f','f32le','-')
+        try:
+            raw, log = decode('-xerror')
+        except ValueError as exc:
+            # The strict pass stops at the first bad frame, so its output shows where that is.
+            intact = len(exc.output)/4/RATE
+            raw, log = decode('-max_error_rate',MAX_DAMAGE)
     except ValueError as exc:
-        reason = re.sub(r'^\[[^\]]*\]\s*','',str(exc).splitlines()[-1])
+        lines = [line for line in str(exc).splitlines() if line.strip()!='Conversion failed!']
+        reason = re.sub(r'^(?:\[[^\]]*\]\s*)+','',lines[-1] if lines else str(exc))
         raise ValueError('Не удалось прочитать аудио. Файл повреждён или формат '
                          f'не поддерживается. FFmpeg: {reason}') from exc
     samples = np.frombuffer(raw, '<f4')
     if len(samples) > MAX_SECONDS * RATE:
         raise ValueError("Запись длиннее часа. Разделите сет на отдельные треки")
+    damaged_at = None
+    if intact is not None:
+        # Lyrics3 and similar tags after the last frame look like a broken frame. No music is lost.
+        length = len(samples)/RATE
+        estimated = 'Estimating duration from bitrate' in log
+        declared = None if estimated else re.search(r'Duration: (\d+):(\d+):([\d.]+)',log)
+        declared = sum(float(x)*k for x,k in zip(declared.groups(),(3600,60,1))) if declared else 0
+        # A file split without re-encoding may open with one frame that lacks its data.
+        opening = intact < .5 and log.count('Error submitting packet') <= 1
+        if (intact < length-.5 and not opening) or declared > length+1:
+            damaged_at = round(intact,1)
     loudness = re.findall(r'I:\s+(-?[\d.]+) LUFS',log)
     gain = min(0., -12.-float(loudness[-1])) if loudness else 0.
-    return samples, round(gain,2)
+    return samples, round(gain,2), damaged_at
 
 
 _VERSION = re.compile(
@@ -198,7 +222,7 @@ def tag(path, tags, picture):
 
 def fades(segments, active_end, decay_end, active_start=0):
     length = sum(b-a for a,b in segments)
-    fade_in = .16 if segments[0][0] > active_start+.001 else .008
+    fade_in = .04 if segments[0][0] > active_start+.001 else .008
     end = segments[-1][1]
     if end >= active_end-.001:
         fade_out = .12
@@ -215,7 +239,8 @@ def render(path, dest, segments, envelope, gain):
     fade_in, fade_out = envelope['in_seconds'], envelope['out_seconds']
     filters = (f'[0:a:0]asetpts=N/SR/TB,atrim=start={a:.6f}:end={b},asetpts=PTS-STARTPTS,'
                f'volume={gain}dB,afade=t=in:d={fade_in},afade=t=out:st={length-fade_out:.6f}:d={fade_out}[out]')
-    ffmpeg('-v','error','-xerror','-threads',1,'-i',path,'-filter_complex_threads',1,
+    # read_source has judged the damage. inspect checks the length and decodes the result strictly.
+    ffmpeg('-v','error','-threads',1,'-i',path,'-filter_complex_threads',1,
            '-filter_complex',filters,'-map','[out]','-map_metadata',-1,'-map_chapters',-1,
            '-ac',2,'-ar',44100,'-c:a','libmp3lame','-b:a','320k','-y',dest)
     return length
