@@ -43,6 +43,38 @@ def read_source(path):
     return samples, round(gain,2)
 
 
+_VERSION = re.compile(
+    r'(?i)\b(?:radio\s+(?:mix|edit|version)|(?:full|club)\s+(?:mix|edit|version)|'
+    r'(?:extended|extendet|original)(?:\s+(?:club\s+)?(?:mix|edit|version))?)\b'
+)
+_REMIX = re.compile(r'(?i)\b(?:remix|re-mix|rmx)\b')
+_GROUP = re.compile(r'\([^()]*\)|\[[^\[\]]*\]')
+
+
+def clean_title(title):
+    """Keep the song title and remix credits, removing edition labels."""
+    def group(match):
+        content = match[0][1:-1]
+        if not (_REMIX.search(content) or _VERSION.fullmatch(content.strip())
+                or re.search(r'(?i)\b(?:mix|edit|version)\s*$',content)):
+            return match[0]
+        credit = ' '.join(_VERSION.sub('',content).split()).strip(' -–—,/')
+        return match[0][0]+credit+match[0][-1] if credit else ''
+
+    text = _GROUP.sub(group,title).strip(' -–—')
+    # Unbracketed edition labels belong at the end, not inside a song name.
+    def edition(match):
+        after = text[match.end():].strip()
+        if not after or after.startswith(('(', '[', '-', '–', '—')) or _REMIX.match(after):
+            return ''
+        if text[:match.start()].rstrip().endswith(('-', '–', '—')) and _REMIX.search(after):
+            return ''
+        return match[0]
+
+    text = _VERSION.sub(edition, text)
+    return ' '.join(text.split()).strip(' -–—') or title.strip()
+
+
 def metadata(path):
     tags = {}
     picture = None
@@ -82,11 +114,16 @@ def metadata(path):
     parts = re.split(r'\s+[-–—]\s+', path.stem, maxsplit=1)
     if len(parts) == 2 and 'artist' not in tags:
         tags['artist'] = parts[0].strip()
-    title = tags.get('title') or parts[-1]
-    title = re.sub(r'(?i)\b(?:extended|extendet|original|full|club)\s+(?:mix|edit|version)\b|\bextended\b', '', title)
-    title = re.sub(r'(?i)\bradio\s+(?:mix|version|edit)\b', '', title)
-    title = re.sub(r'\(\s*\)|\[\s*\]', '', title)
-    tags['title'] = (' '.join(title.split()).strip(' -–—') or path.stem) + ' (Radio Edit)'
+    title = clean_title(tags.get('title') or parts[-1])
+    if not _REMIX.search(title):
+        # A tag may contain only the base title while the filename credits a remix.
+        stem = clean_title(parts[-1])
+        credit = next((m[0] for m in _GROUP.finditer(stem) if _REMIX.search(m[0])), None)
+        if credit:
+            title += ' ' + credit
+        elif stem.casefold().startswith(title.casefold()+' ') and _REMIX.search(stem):
+            title = stem
+    tags['title'] = title
     return tags, picture
 
 
@@ -108,7 +145,20 @@ def tag(path, tags, picture):
     data.save(path, v2_version=3)
 
 
-def render(path, dest, segments, duration, gain):
+def fades(segments, active_end, decay_end):
+    length = sum(b-a for a,b in segments)
+    fade_in = .16 if segments[0][0] > 0 else .008
+    end = segments[-1][1]
+    if end >= active_end-.001:
+        fade_out = .12
+    elif abs(end-decay_end) < .001:
+        fade_out = 1.2
+    else:
+        fade_out = 2.2
+    return dict(in_seconds=min(length*.15,fade_in), out_seconds=min(length*.15,fade_out))
+
+
+def render(path, dest, segments, envelope, gain):
     # Overlap the lead-in before each downbeat, keeping the beat interval intact.
     num = len(segments)
     filters = ['[0:a:0]asetpts=N/SR/TB,asplit='+str(num)+''.join(f'[a{k}]' for k in range(num))]
@@ -121,8 +171,7 @@ def render(path, dest, segments, duration, gain):
         else:
             filters.append('[p0]anull[s0]')
         length += b-a
-    fade_in = .008 if segments[0][0] < .1 else .08
-    fade_out = min(length*.15, .12 if duration-segments[-1][1] < .3 else 3.2)
+    fade_in, fade_out = envelope['in_seconds'], envelope['out_seconds']
     filters.append(f'[s{num-1}]volume={gain}dB,afade=t=in:d={fade_in},afade=t=out:st={length-fade_out:.6f}:d={fade_out}[out]')
     ffmpeg('-v','error','-xerror','-threads',1,'-i',path,'-filter_complex_threads',1,
            '-filter_complex',';'.join(filters),'-map','[out]','-map_metadata',-1,'-map_chapters',-1,

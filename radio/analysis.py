@@ -152,6 +152,69 @@ def plan(times, q, energy, similarity, target, locked, join):
     return result
 
 
+def drum_intro(bands, bpm, phase, start, end):
+    """Find a change from a stable, bass-heavy loop to sustained melodic content."""
+    beat = 60 / bpm
+    if bpm < 100:
+        beat /= 2
+    first = start + (phase-start) % beat
+    if first - start > .85 * beat:
+        first = start
+    edges = np.rint(np.arange(first, min(end, start+56), beat)*FPS).astype(int)
+    if len(edges) < 25:
+        return start
+    # Compare one bar with its predecessor, preserving the within-beat pattern.
+    # Each spectrum window spans 64 ms. Keep it inside this beat so an attack
+    # at the next boundary cannot make the final drum beat look melodic.
+    frames = edges[:-1,None] + np.arange(int(beat*FPS)-6)
+    beats = bands[frames]
+    tone = beats[:,:,4:].mean(axis=(1,2))
+    bass = beats[:,:,:3].mean(axis=(1,2))
+    db = 20*np.log10(tone+1e-6)
+    body = np.percentile(bands[:,4:].mean(axis=1),70)
+    if np.median(tone[:12]) > .48*body or np.median(bass[:12]) < np.median(tone[:12]):
+        return start
+    loops = beats[:,:,4:].reshape(len(tone),-1)
+    loops = loops - loops.mean(axis=1,keepdims=True)
+    loops /= np.maximum(np.linalg.norm(loops,axis=1,keepdims=True),1e-6)
+    matches = (loops[4:]*loops[:-4]).sum(axis=1)
+    baseline = np.median(db[:12])
+    for i in range(12,len(tone)-8):
+        if (db[i] >= baseline+3 and np.median(db[i:i+8]) >= baseline+4.5
+                and np.median(matches[:i-4]) > .78
+                and np.std(db[:i]) < 2.5):
+            # Keep the pickup intact by fading in just before its first attack.
+            return round(float(edges[i]/FPS-.16),4)
+    return start
+
+
+def decay_end(samples, start, end):
+    """Trim only the quiet last third of a sustained fade, never a brief final hit."""
+    step = RATE//2
+    stop = round(end*RATE)
+    count = min(36, int((end-start)*2))
+    if count < 14:
+        return end
+    tail = samples[stop-count*step:stop].reshape(count,step)
+    level = 10*np.log10(np.mean(tail**2,axis=1)+1e-12)
+    if level[-1] > level.max()-24:
+        return end
+    # Measure from the last loud half-second or the last two-second plateau.
+    # A quiet verse followed by a brief fade must not count as one long fade.
+    last = int(np.flatnonzero(level > level.max()-4)[-1])
+    plateaus = np.flatnonzero(level[4:] >= level[:-4]-2)
+    if len(plateaus):
+        last = max(last, int(plateaus[-1])+4)
+    decay = level[last:]
+    if len(decay) < 14 or np.mean(np.diff(decay) < -.45) < .65:
+        return end
+    if np.max(np.diff(decay)) > 6 or decay[len(decay)//2] > decay[0]-9:
+        return end
+    quiet = int(np.flatnonzero(decay > decay[0]-22)[-1])
+    remove = min((len(decay)-quiet-2)*.5, len(decay)/6, 5.)
+    return round(end-remove,4) if remove >= 1 else end
+
+
 def analyze(samples, target=210, join=True):
     seconds = len(samples) / RATE
     if seconds < 1:
@@ -170,8 +233,19 @@ def analyze(samples, target=210, join=True):
     times = grid(bands, bpm, phase, start, end, locked)
     q, energy, sim = describe(bands, times)
     choices = plan(times, q, energy, sim, target, locked, join)
+    intro = drum_intro(bands,bpm,phase,start,end) if locked and end-start > 160 else start
+    tail = decay_end(samples,start,end) if end-start > 160 else end
+    for choice in choices:
+        segments = choice['segments']
+        spare = sum(b-a for a,b in segments)-160
+        if 0 < intro-segments[0][0] <= spare and intro < segments[0][1]-1:
+            spare -= intro-segments[0][0]
+            segments[0][0] = intro
+        if 0 < segments[-1][1]-tail <= spare and tail > segments[-1][0]+1:
+            segments[-1][1] = tail
     wave = [int(100 * np.sqrt(part.mean()/peak)) for part in np.array_split(env, min(320, len(env)))]
     return dict(duration=round(seconds, 4), active_end=round(end,4),
+                intro_end=round(intro,4), decay_end=round(tail,4),
                 bpm=bpm, beat_confidence=round(confidence, 3),
                 waveform=wave, sections=[dict(start=round(float(a), 3), end=round(float(b), 3),
                 interest=round(float(v), 3)) for a,b,v in zip(times, times[1:], q)],

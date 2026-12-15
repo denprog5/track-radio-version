@@ -9,7 +9,7 @@ from time import perf_counter
 
 from . import VERSION
 from .analysis import analyze
-from .audio import FORMATS, filename, inspect, metadata, read_source, render, tag
+from .audio import FORMATS, fades, filename, inspect, metadata, read_source, render, tag
 
 WORKERS = min(4, max(1, (os.cpu_count() or 2)//2))
 
@@ -160,6 +160,7 @@ def process(path, output=None, target=210, choice=1, segments=None, join=True,
         coverage = round(sum(any(a <= (s['start']+s['end'])/2 <= b for a,b in segments)
                              for s in peaks)/len(peaks),3)
     length = validate(segments, report['duration'])
+    report['fades'] = fades(segments,report['active_end'],report['decay_end'])
     report.update(key=key, source=str(path), tags=tags, segments=segments, coverage=coverage,
                   length=round(length,3), cached=False, version=VERSION,
                   audit=audit(report['sections'],segments))
@@ -169,7 +170,7 @@ def process(path, output=None, target=210, choice=1, segments=None, join=True,
             tmp = Path(f.name)
         try:
             for attempt in range(2):
-                render(path, tmp, segments, report['active_end'], gain)
+                render(path, tmp, segments, report['fades'], gain)
                 tag(tmp, tags, picture)
                 report['qc'] = inspect(tmp, length)
                 report['gain_db'] = gain

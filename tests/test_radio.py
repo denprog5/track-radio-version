@@ -7,13 +7,33 @@ import zipfile
 import numpy as np
 
 from main import verify
-from radio.analysis import RATE, analyze
-from radio.audio import ffmpeg, inspect, metadata
+from radio.analysis import RATE, analyze, decay_end, drum_intro
+from radio.audio import clean_title, fades, ffmpeg, inspect, metadata
 from radio.batch import discover, process, run, sidecar, validate
 from radio.update import unpack
 
 
 class Analysis(unittest.TestCase):
+    def test_title_editions(self):
+        cases = {
+            'Sky Bird (Extended Mix)': 'Sky Bird',
+            'Sun [ORIGINAL MIX]': 'Sun',
+            'Sun - Extended Version': 'Sun',
+            'Sun (Radio Edit)': 'Sun',
+            'Sun (Mira Extended Remix)': 'Sun (Mira Remix)',
+            'Sun [Original Mira Remix]': 'Sun [Mira Remix]',
+            'Sun (Mira Remix) (Extended)': 'Sun (Mira Remix)',
+            'Sun (feat. O) (Mira Remix)': 'Sun (feat. O) (Mira Remix)',
+            'Sun - Mira Original Remix': 'Sun - Mira Remix',
+            'Sun Extended Remix': 'Sun Remix',
+            'Original Love': 'Original Love',
+            'Extended Play': 'Extended Play',
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(clean_title(raw),expected)
+                self.assertEqual(clean_title(expected),expected)
+
     def test_dj_edges(self):
         time = np.arange(330*RATE)/RATE
         samples = .25*np.sin(2*np.pi*60*time)*np.exp(-10*(time%.5))
@@ -24,6 +44,28 @@ class Analysis(unittest.TestCase):
         self.assertEqual(len(first),1)
         self.assertAlmostEqual(first[0][0],60,delta=.5)
         self.assertAlmostEqual(first[0][1],270,delta=4)
+
+    def test_short_mix_with_drum_intro(self):
+        t = np.arange(195*RATE)/RATE
+        samples = .5*np.sin(2*np.pi*60*t)*np.exp(-8*(t%.5))
+        samples += .025*np.sin(2*np.pi*650*t)*np.exp(-10*(t%.5))
+        samples += .22*np.sin(2*np.pi*440*t)*(t>=12)
+        samples *= 10**(-np.maximum(t-185,0)*.25)
+        report = analyze(samples.astype('f'))
+        a,b = report['alternatives'][0]['segments'][0]
+        self.assertAlmostEqual(a,12,delta=.45)
+        self.assertTrue(190 <= b <= 193)
+        self.assertGreaterEqual(b-a,160)
+        self.assertEqual(fades([[a,b]],report['active_end'], report['decay_end']),
+                         dict(in_seconds=.16,out_seconds=1.2))
+
+    def test_protect_musical_edges(self):
+        bands = np.ones((20000,12),'f')
+        self.assertEqual(drum_intro(bands,120,0,0,200),0)
+        values = np.repeat([1.]*10+[.25]*18+[.15,.09,.04,.02,.008,.003,.001,.0005],RATE//2)
+        self.assertEqual(decay_end(values,0,18),18)
+        self.assertEqual(fades([[5,200]],250,250),dict(in_seconds=.16,out_seconds=2.2))
+        self.assertEqual(fades([[0,250]],250,250),dict(in_seconds=.008,out_seconds=.12))
 
     def test_weak_rhythm(self):
         r = analyze(np.random.default_rng(42).standard_normal(RATE*390,dtype='f')*.1)
@@ -64,10 +106,16 @@ class IO(unittest.TestCase):
                 self.assertAlmostEqual(report['length'],6,delta=.2)
                 self.assertEqual(report['qc']['bitrate'],320000)
                 if ext in ('wav','flac','mp3','m4a','ogg','opus'):
-                    self.assertEqual(report['qc']['title'],'Мелодия (Radio Edit)')
+                    self.assertEqual(report['qc']['title'],'Мелодия')
                     self.assertEqual(report['qc']['artist'],'Тест')
         self.assertEqual(len(discover(self.root)),9)
         self.assertEqual(len(list((self.root/'Radio').glob('*.mp3'))),9)
+
+    def test_remix_in_filename(self):
+        path = self.create('mp3','Тест - Мелодия (Alex Extended Remix)')
+        result = process(path)
+        self.assertEqual(result['qc']['title'],'Мелодия (Alex Remix)')
+        self.assertEqual(Path(result['output']).name,'Тест - Мелодия (Alex Remix).mp3')
 
     def test_manual_join_and_cache(self):
         path = self.create('mp3')
