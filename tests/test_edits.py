@@ -312,6 +312,19 @@ class Editing(unittest.TestCase):
             w.close()
             start.assert_called_once_with(self.root,False)
 
+    def test_update_is_found_after_a_failed_check(self):
+        w = Window(self.settings)
+        self.addCleanup(w.close)
+        answers = [OSError('offline'),None,{'tag_name':'v9.0.0'}]
+        with patch('radio.gui.update.check',side_effect=answers) as check, \
+                patch('radio.gui.update.prepare',return_value=self.root), \
+                patch('radio.gui.update.start_worker') as start:
+            w.recheck.setInterval(20)
+            w.recheck.start()
+            self.wait(lambda:start.called and not w.tasks)
+            start.assert_called_once_with(self.root,True)
+            self.assertEqual(check.call_count,3)
+
     def test_automatic_update_restarts_idle_window(self):
         w = Window(self.settings)
         self.addCleanup(w.close)

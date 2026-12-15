@@ -6,7 +6,7 @@ import sys
 import tempfile
 import threading
 
-from PySide6.QtCore import Qt, QThread, Signal, QPointF, QRectF, QSize, QUrl, QSettings, QStandardPaths
+from PySide6.QtCore import Qt, QThread, Signal, QPointF, QRectF, QSize, QTimer, QUrl, QSettings, QStandardPaths
 from PySide6.QtGui import (QColor, QPainter, QIcon, QPalette, QPen, QPixmap, QPolygonF, QShortcut,
     QKeySequence)
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
@@ -630,7 +630,16 @@ class Window(QMainWindow):
             self.shortcuts.append(shortcut)
         # Set by the updater after it failed to replace files in use.
         skip = os.environ.pop('TRV_SKIP_UPDATE','')
+        self.recheck = QTimer(self)
+        self.recheck.setInterval(15*60*1000)
+        self.recheck.timeout.connect(self.auto_update)
         if getattr(sys,'frozen',False) and not skip:
+            self.check_update(True)
+            self.recheck.start()
+
+    def auto_update(self):
+        """One failed or stale answer at startup must not postpone an update until tomorrow."""
+        if self.version.isEnabled() and self.staged_update is None and not self.closing:
             self.check_update(True)
 
     def restore_size(self):
@@ -1209,7 +1218,6 @@ class Window(QMainWindow):
             self.stop.set()
             self.status.setText('Завершаю операции…')
             e.ignore()
-            from PySide6.QtCore import QTimer
             QTimer.singleShot(500,self.close)
         else:
             self.temp.cleanup()
