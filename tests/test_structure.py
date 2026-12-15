@@ -23,6 +23,26 @@ def dance_track(bpm, offset=.19):
 
 
 class Structure(unittest.TestCase):
+    def test_pad_surges_and_an_actual_kick_return(self):
+        # Half-second beats. High energy without the recurring attack must
+        # not split the breakdown, even for a swell longer than eight bars.
+        bands = np.ones((20000,12))
+        pulse = np.tile(np.r_[np.ones(10)*4,np.ones(40)],400)
+        bands[:,:3] *= pulse[:,None]
+        bands[4000:15000,:3] = .12
+        bands[5500:5750,:3] = 1.6
+        bands[7000:7500,:3] = .49
+        bands[8500:12500,:3] = .85
+        def find():
+            return [(s['start'],s['end']) for s in classify(bands,100,120,0,1,0,200,0,200)
+                    if s['kind']=='breakdown']
+        self.assertEqual(find(),[(40,150)])
+        bands[9600:10400,:3] = pulse[9600:10400,None]
+        spans = find()
+        self.assertEqual(len(spans),2)
+        self.assertLessEqual(spans[0][1],96)
+        self.assertGreaterEqual(spans[1][0],104)
+
     def test_extended_breakdown_and_transition(self):
         # A long pad crosses the bass threshold several times, with no beat return.
         bands = np.ones((18000,12))

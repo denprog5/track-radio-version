@@ -40,6 +40,16 @@ def output_to_source(segments, seconds):
     return segments[-1][1]
 
 
+def source_to_output(segments, seconds):
+    """Return None for a click in a section omitted from the radio edit."""
+    offset = 0.
+    for a,b in segments:
+        if a <= seconds < b:
+            return offset+seconds-a
+        offset += b-a
+    return None
+
+
 def draft_key(path):
     return 'cuts/'+hashlib.sha256(str(path).casefold().encode()).hexdigest()
 

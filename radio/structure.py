@@ -56,15 +56,44 @@ def rise_length(a, b, treble, activity):
     return 0
 
 
-def merge_lulls(low, smooth):
+def kick_pattern(bands, edges, bass):
+    """Compare the low-frequency envelope of each beat with the track's own pulse."""
+    strong = bass > -3
+    if strong.sum() < 24:
+        return None
+    # Sample relative to each beat, so small tempo/rounding differences do
+    # not shift the envelope. Centre in dB to compare shape, not gain.
+    frames = edges[:-1,None]+(np.diff(edges)[:,None]*np.arange(24)//24)
+    envelope = np.log1p(np.linalg.norm(bands[frames,:3],axis=2))
+    envelope -= envelope.mean(axis=1,keepdims=True)
+    pulse = np.median(envelope[strong],axis=0)
+    if np.ptp(pulse) < .35:
+        return None
+    norm = np.linalg.norm(envelope,axis=1)*np.linalg.norm(pulse)
+    similarity = (envelope @ pulse)/np.maximum(norm,1e-8)
+    matches = (bass > -7) & (similarity > .65) & (np.ptp(envelope,axis=1) > .35)
+    # Do not extrapolate a rare kick from just one drop to the whole track.
+    return matches if matches[strong].mean() >= .65 and matches.mean() >= .3 else None
+
+
+def merge_lulls(low, smooth, kicks=None):
     """Keep one quiet passage until the low end really returns."""
     for a,b in runs(~low):
-        if not a or b == len(low) or b-a > 24:
+        if not a or b == len(low) or b-a > 96:
             continue
-        # A weak swell in a pad is not a new dance section. A sustained
-        # return, even for one bar, is a meaningful boundary.
-        if b-a <= 3 or (np.median(smooth[a:b]) < -6
-                        and np.count_nonzero(smooth[a:b] > -4) < 3):
+        gap = smooth[a:b]
+        if kicks is not None and b-a >= 4:
+            # Keep even a short return of the regular kick. A long pad can
+            # cross the bass threshold many times without restoring that pulse.
+            if np.max(np.convolve(kicks[a:b],np.ones(6),mode='valid')) >= min(4,b-a-1):
+                continue
+            context = low[max(0,a-32):a].sum()+low[b:b+32].sum()
+            sustained = np.any(np.diff(runs(gap > -4),axis=1) >= 8)
+            if context >= 24 and not sustained and (b-a <= 8 or np.median(gap)<-4):
+                low[a:b] = True
+                continue
+        if b-a <= 3 or (b-a <= 24 and np.median(gap) < -6
+                        and np.count_nonzero(gap > -4) < 3):
             low[a:b] = True
     # Use a second threshold at the edges of a long breakdown. A quiet
     # sustained pad can sit just above the detection threshold for several beats.
@@ -101,8 +130,9 @@ def classify(bands, fps, bpm, phase, confidence, start, end, intro, tail):
     smooth = np.median(np.lib.stride_tricks.sliding_window_view(
         np.pad(bass,2,mode='edge'),5),axis=1)
     low = smooth < -10
+    kicks = kick_pattern(bands,edges,bass)
     for a,b in runs(~low):
-        if 0 < a and b < n and b-a <= 4:
+        if 0 < a and b < n and b-a <= 4 and (kicks is None or kicks[a:b].sum()<4):
             low[a:b] = True
     for a,b in runs(low):
         if b-a < 4 or (b-a < 8 and np.median(bass[a:b]) > -14):
@@ -117,7 +147,7 @@ def classify(bands, fps, bpm, phase, confidence, start, end, intro, tail):
         if (post-np.median(bass[i-16:i]) >= 6 and post > -2
                 and change[i] > .6 and post-np.median(bass[i-4:i]) >= 9):
             low[i-4:i] = True
-    merge_lulls(low,smooth)
+    merge_lulls(low,smooth,kicks)
 
     for a,b in runs(low):
         if b == n:

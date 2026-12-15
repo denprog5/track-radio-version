@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QApplication
 
 from radio.audio import ffmpeg
 from radio.batch import process
-from radio.editing import moved,output_to_source
+from radio.editing import moved,output_to_source,source_to_output
 from radio.gui import Window
 
 
@@ -24,6 +24,8 @@ class Editing(unittest.TestCase):
         self.assertEqual(moved(source,(1,1),500,500)[1],[110,340])
         self.assertEqual(output_to_source(source,70),110)
         self.assertEqual(output_to_source(source,75),115)
+        self.assertEqual(source_to_output(source,115),75)
+        self.assertIsNone(source_to_output(source,95))
         self.assertEqual(source,[[20,90],[110,285]])
 
     def setUp(self):
@@ -108,17 +110,52 @@ class Editing(unittest.TestCase):
         self.assertAlmostEqual(w.player.position(),5000,delta=250)
         QTest.keyClick(wave,Qt.Key_Space)
         self.assertEqual(w.player.playbackState(),QMediaPlayer.PausedState)
+        QTest.mouseClick(wave,Qt.LeftButton,pos=QPoint(wave.width()//3,40))
+        self.assertEqual(w.player.playbackState(),QMediaPlayer.PausedState)
+        self.assertAlmostEqual(w.player.position(),3333,delta=100)
         QTest.keyClick(wave,Qt.Key_Space)
         self.wait(lambda:w.player.isPlaying())
+        events = []
+        w.player.playbackStateChanged.connect(events.append)
         QTest.mouseClick(wave,Qt.LeftButton,pos=QPoint(wave.width()//4,40))
-        self.assertFalse(w.player.isPlaying())
+        self.assertTrue(w.player.isPlaying())
+        self.assertEqual(events,[])
+        self.assertAlmostEqual(w.player.position(),2500,delta=100)
         self.assertAlmostEqual(w.cursor_seconds,2.5,delta=.03)
         w.edit([[1,4],[6,9]])
         w.preview.click()
         self.wait(lambda:w.player.isPlaying() and not w.tasks)
         self.assertEqual(w.playing_edit,[[1,4],[6,9]])
+        events.clear()
+        w.seek(7)
+        self.assertTrue(w.player.isPlaying())
+        self.assertAlmostEqual(w.player.position(),4000,delta=100)
+        self.assertEqual(events,[])
+        w.seek(5)
+        self.wait(lambda:w.player.isPlaying())
+        self.assertIsNone(w.playing_edit)
+        self.assertAlmostEqual(w.player.position(),5000,delta=200)
         self.assertFalse((self.root/'Radio').exists())
         w.stop_sound()
+
+    def test_home_folder_is_shared_by_both_pickers(self):
+        w = Window(self.settings)
+        with patch('radio.gui.QFileDialog.getExistingDirectory',return_value=str(self.root)):
+            w.home_button.click()
+        self.assertFalse(w.tasks)
+        w.close()
+        w = Window(QSettings(self.settings.fileName(),QSettings.IniFormat))
+        self.addCleanup(w.close)
+        with patch('radio.gui.QFileDialog.getOpenFileNames',return_value=([],'')) as files:
+            w.open_file.click()
+            self.assertEqual(files.call_args.args[2],str(self.root))
+        with patch('radio.gui.QFileDialog.getExistingDirectory',return_value='') as folder:
+            w.open_dir.click()
+            self.assertEqual(folder.call_args.args[2],str(self.root))
+            w.home_button.click()
+        self.assertEqual(w.home_folder(),str(self.root))
+        self.settings.setValue('homeFolder',str(self.root/'gone'))
+        self.assertNotEqual(w.home_folder(),str(self.root/'gone'))
 
     def test_queue_export_during_analysis(self):
         path = self.track('Band - Fast.wav')

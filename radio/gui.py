@@ -4,7 +4,7 @@ import sys
 import tempfile
 import threading
 
-from PySide6.QtCore import Qt, QThread, Signal, QRectF, QUrl, QSettings
+from PySide6.QtCore import Qt, QThread, Signal, QRectF, QUrl, QSettings, QStandardPaths
 from PySide6.QtGui import QColor, QPainter, QIcon, QPixmap, QShortcut, QKeySequence
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QLabel, QPushButton, QHBoxLayout,
@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QLabel, QPush
 from . import VERSION
 from .audio import ffmpeg, fades, render
 from .batch import discover, run
-from .editing import Draft, points, moved, output_to_source
+from .editing import Draft, points, moved, output_to_source, source_to_output
 from . import update
 
 MINT = '#7cefc3'
@@ -276,6 +276,9 @@ class Window(QMainWindow):
         self.version = button('v'+VERSION, self.check_update)
         self.version.setToolTip('Проверить обновления')
         top.addWidget(self.version)
+        self.home_button = button('Стартовая папка',self.choose_home)
+        self.home_button.setToolTip(self.home_folder())
+        top.addWidget(self.home_button)
         self.open_file = button('Файлы', self.pick_files)
         self.open_dir = button('Папка', self.pick_folder)
         top.addWidget(self.open_file)
@@ -448,13 +451,29 @@ class Window(QMainWindow):
         if not self.busy:
             self.load([u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()])
 
+    def home_folder(self):
+        stored = self.settings.value('homeFolder','',type=str)
+        if stored and Path(stored).is_dir():
+            return stored
+        return QStandardPaths.writableLocation(QStandardPaths.MusicLocation)
+
+    def choose_home(self):
+        folder = QFileDialog.getExistingDirectory(self,'Стартовая папка для файлов и папок',
+                                                 self.home_folder())
+        if folder:
+            folder = str(Path(folder))
+            self.settings.setValue('homeFolder',folder)
+            self.settings.sync()
+            self.home_button.setToolTip(folder)
+            self.status.setText('Стартовая папка · '+self.fontMetrics().elidedText(folder,Qt.ElideMiddle,400))
+
     def pick_folder(self):
-        folder = QFileDialog.getExistingDirectory(self,'Папка с музыкой')
+        folder = QFileDialog.getExistingDirectory(self,'Папка с музыкой',self.home_folder())
         if folder:
             self.load([folder])
 
     def pick_files(self):
-        files,_ = QFileDialog.getOpenFileNames(self,'Музыка')
+        files,_ = QFileDialog.getOpenFileNames(self,'Музыка',self.home_folder())
         if files:
             self.load(files)
 
@@ -487,7 +506,7 @@ class Window(QMainWindow):
 
     def lock(self, mode):
         self.busy = mode
-        for widget in (self.open_file,self.open_dir,self.join,self.target):
+        for widget in (self.open_file,self.open_dir,self.home_button,self.join,self.target):
             widget.setEnabled(not mode)
         self.go.setEnabled(bool(self.paths) and mode!='search')
         self.go.setText('Остановить' if mode=='export' else 'Сделать радио')
@@ -709,8 +728,25 @@ class Window(QMainWindow):
     def seek(self,t):
         if 'segments' not in self.current():
             return
-        self.stop_sound()
         self.place(t)
+        position = self.cursor_seconds
+        playing = self.player.isPlaying() or self.pending_play is not None
+        if self.playing_edit:
+            position = source_to_output(self.playing_edit,position)
+            if position is None:
+                # The selected audio exists only in the original.
+                selected = self.cursor_seconds
+                self.stop_sound()
+                self.place(selected)
+                if playing:
+                    self.play_file(self.current()['source'],selected)
+                return
+        if self.rendering:
+            self.stop_sound()
+        elif self.pending_play is not None:
+            self.pending_play = round(position*1000)
+        elif playing or self.player.playbackState()==QMediaPlayer.PlaybackState.PausedState:
+            self.player.setPosition(round(position*1000))
 
     def advance(self,ms):
         if not self.player.isPlaying() or 'segments' not in self.current():
