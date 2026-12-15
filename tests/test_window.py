@@ -29,4 +29,6 @@ class WindowTest(unittest.TestCase):
             self.assertFalse(window.card.isHidden())
             self.assertFalse(window.apply.isEnabled())
             self.assertTrue(window.play.isEnabled())
+            self.assertEqual(window.wave.region_at(window.wave.width()/2)['kind'],'main')
+            self.assertFalse(window.wave.grab().isNull())
             window.close()

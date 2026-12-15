@@ -9,6 +9,7 @@ from time import perf_counter
 
 from . import VERSION
 from .analysis import analyze
+from .structure import audit_structure
 from .audio import FORMATS, fades, filename, inspect, metadata, read_source, render, tag
 
 WORKERS = min(4, max(1, (os.cpu_count() or 2)//2))
@@ -68,6 +69,10 @@ def warnings(report):
         result.append('strongest_omitted')
     if report['audit']['weak_edges']:
         result.append('weak_edges')
+    if report['audit']['clipped_drops']:
+        result.append('clipped_drop')
+    if report['audit']['omitted_drops'] and not report['audit']['drops']:
+        result.append('no_drop_kept')
     if not report['tags'].get('artist'):
         result.append('missing_artist')
     if qc.get('silence_at'):
@@ -164,6 +169,7 @@ def process(path, output=None, target=210, choice=1, segments=None, join=True,
     report.update(key=key, source=str(path), tags=tags, segments=segments, coverage=coverage,
                   length=round(length,3), cached=False, version=VERSION,
                   audit=audit(report['sections'],segments))
+    report['audit'].update(audit_structure(report['structure'],segments))
     if not preview:
         folder.mkdir(parents=True, exist_ok=True)
         with NamedTemporaryFile(dir=folder, prefix='.radio-', suffix='.mp3', delete=False) as f:

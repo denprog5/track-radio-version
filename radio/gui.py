@@ -44,7 +44,12 @@ QProgressBar { background:#272a2f; border:0; border-radius:2px; }
 QProgressBar::chunk { background:#7cefc3; border-radius:2px; }
 QToolTip, QMessageBox, QMessageBox QLabel { color:#f3f5f6; background:#222529; }
 """
-REASONS = dict(short_source='Короткий оригинал',too_short='Слишком коротко',long_edit='Длинная версия',
+ROLES = {'main':('Основа','#a4abb4'), 'intro':('Вступление','#97b4ca'),
+         'outro':('Финал','#97b4ca'), 'drum_intro':('Отбивка','#f5bd84'),
+         'drum_outro':('Отбивка','#f5bd84'), 'breakdown':('Яма','#ac9afd'),
+         'break':('Брейк','#79aaff'), 'buildup':('Разгон','#ff987e'), 'drop':('Дроп',MINT)}
+REASONS = dict(clipped_drop='Срезан дроп',no_drop_kept='Дроп вне монтажа',
+               short_source='Короткий оригинал',too_short='Слишком коротко',long_edit='Длинная версия',
                weak_beat='Нестабильный ритм',check_join='Проверить стык',missed_highlights='Часть пиков вне монтажа',
                strongest_omitted='Пик вне монтажа',weak_edges='Проверить края',
                missing_artist='Нет исполнителя',silence='Есть пауза',peak_over_0='Пик выше 0 dBTP',low_level='Низкий уровень')
@@ -91,14 +96,15 @@ class Wave(QWidget):
     cursor = None
     def __init__(self):
         super().__init__()
-        self.setMinimumHeight(98)
+        self.setMinimumHeight(128)
+        self.setMouseTracking(True)
         self.setCursor(Qt.PointingHandCursor)
 
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.setPen(Qt.NoPen)
-        w,h = self.width(),self.height()
+        w,h = self.width(),self.height()-30
         r = self.report
         if not r:
             return
@@ -112,13 +118,44 @@ class Wave(QWidget):
             height = max(3, h*v/105)
             p.setBrush(QColor(MINT if any(a<=t<=b for a,b in ranges) else '#4c5158'))
             p.drawRoundedRect(QRectF(t*w,(h-height)/2,max(1,w/len(values)*.69),height),1,1)
+        font = p.font()
+        font.setPixelSize(11)
+        p.setFont(font)
+        for row in r.get('structure',[]):
+            name,tint = ROLES[row['kind']]
+            x = w*row['start']/r['duration']
+            width = w*(row['end']-row['start'])/r['duration']
+            p.fillRect(QRectF(x,h+5,max(1,width-2),4),QColor(tint))
+            if width < p.fontMetrics().horizontalAdvance(name)+2:
+                name = {'drop':'Д','breakdown':'Я','buildup':'↗','drum_intro':'Бит',
+                        'drum_outro':'Бит','break':'Б'}.get(row['kind'],'')
+            if name and width >= p.fontMetrics().horizontalAdvance(name)+2:
+                p.setPen(QColor(tint))
+                p.drawText(QRectF(x,h+10,width,18),Qt.AlignCenter,name)
         if self.cursor is not None:
             p.fillRect(int(self.cursor*w),0,2,h,QColor('white'))
         p.end()
 
+    def region_at(self,x):
+        if self.report:
+            t = self.report['duration']*x/self.width()
+            return next((r for r in self.report.get('structure',[]) if r['start']<=t<r['end']),None)
+
+    def mouseMoveEvent(self,event):
+        row = self.region_at(event.position().x())
+        if row:
+            role = ROLES[row['kind']][0]
+            self.setToolTip(f"{role}  ·  {stamp(row['start'])} – {stamp(row['end'])}\n"
+                            "Нажмите на полосу, чтобы услышать переход")
+        else:
+            self.setToolTip('Нажмите, чтобы услышать 12 секунд оригинала')
+
     def mousePressEvent(self, event):
         if self.report:
             self.cursor = event.position().x()/self.width()
+            row = self.region_at(event.position().x())
+            if row and event.position().y()>=self.height()-30:
+                self.cursor = max(0,row['start']-4)/self.report['duration']
             self.update()
             self.clicked.emit(self.cursor*self.report['duration'])
 

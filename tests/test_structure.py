@@ -1,0 +1,89 @@
+import unittest
+
+import numpy as np
+
+from radio.analysis import RATE, analyze
+from radio.structure import audit_structure, classify, novelty, priorities
+
+
+def dance_track(bpm, offset=.19):
+    """Controlled two-drop arrangement. Beat numbers are independent of the detector."""
+    t = np.arange(round((512*60/bpm+offset)*RATE),dtype='d')/RATE-offset
+    beat = t*bpm/60
+    def span(a,b):
+        return (beat>=a) & (beat<b)
+    low = span(96,160) | span(224,228) | span(288,336)
+    kick = .55*np.exp(-7*(beat%1))*np.sin(2*np.pi*60*t)
+    bass = .18*np.sin(2*np.pi*92*t)
+    lead = (.15*np.sin(2*np.pi*440*t)+.06*np.sin(2*np.pi*660*t))*span(32,448)
+    noise = np.random.default_rng(42).standard_normal(len(t))
+    hats = .04*np.exp(-8*((beat+.5)%1))*noise
+    build = span(144,160)*(beat-144)/16 + span(320,336)*(beat-320)/16
+    return np.where(t>=0,(kick+bass)*(~low)+lead+hats+.18*build*noise,0).astype('f')
+
+
+class Structure(unittest.TestCase):
+    def test_arrangements(self):
+        for bpm in (120,128,140,165,174):
+            with self.subTest(bpm=bpm):
+                result = analyze(dance_track(bpm))
+                rows = result['structure']
+                self.assertAlmostEqual(result['bpm'],bpm,delta=.2)
+                self.assertTrue(all(x['end']==y['start'] for x,y in zip(rows,rows[1:])))
+                self.assertTrue(all(x['end']>x['start'] for x in rows))
+                drops = [x['start'] for x in rows if x['kind']=='drop']
+                self.assertEqual(len(drops),2)
+                for actual,beat in zip(drops,(160,336)):
+                    self.assertAlmostEqual(actual,.19+beat*60/bpm,delta=60/bpm)
+                builds = [r['start'] for r in rows if r['kind']=='buildup']
+                self.assertEqual(len(builds),2)
+                for actual,beat in zip(builds,(144,320)):
+                    self.assertAlmostEqual(actual,.19+beat*60/bpm,delta=60/bpm)
+                self.assertTrue({'drum_intro','breakdown','buildup','break','drum_outro'}
+                                <= {x['kind'] for x in rows})
+                audit = audit_structure(rows,result['alternatives'][0]['segments'])
+                self.assertEqual(len(audit['drops']),2)
+                self.assertFalse(audit['clipped_drops'])
+                segments = result['alternatives'][0]['segments']
+                self.assertGreaterEqual(sum(b-a for a,b in segments),160)
+                if bpm==140:
+                    self.assertAlmostEqual(segments[-1][1],.19+448*60/bpm,delta=60/bpm)
+
+    def test_no_drops_on_uniform_bass_or_uncertain_tempo(self):
+        bands = np.ones((16000,12))
+        bands[4000:10000,5:]*=12
+        self.assertNotIn('drop',{r['kind'] for r in classify(bands,100,120,0,1,0,160,0,160)})
+        bands[:4000,:3]*=.01
+        self.assertEqual([r['kind'] for r in classify(bands,100,120,0,.2,0,160,0,160)],['main'])
+
+    def test_isolated_kick_and_brief_pause_are_not_drops(self):
+        bands = np.ones((16000,12))
+        bands[4000:4200,:3] *= .01
+        bands[8000:10000,:3] *= .01
+        bands[8800:8850,:3] = 1
+        rows = classify(bands,100,120,0,1,0,160,0,160)
+        self.assertIn('break',[row['kind'] for row in rows])
+        self.assertEqual([row['start'] for row in rows if row['kind']=='drop'],[100])
+
+    def test_quiet_offset_arrangement(self):
+        # A separate gain, leading silence, tempo and steady recording noise.
+        track = dance_track(132,offset=2.43)*.07
+        track += np.random.default_rng(77).normal(0,.0001,len(track)).astype('f')
+        result = analyze(track)
+        drops = [r['start'] for r in result['structure'] if r['kind']=='drop']
+        self.assertEqual(len(drops),2)
+        for actual,beat in zip(drops,(160,336)):
+            self.assertAlmostEqual(actual,2.43+beat*60/132,delta=60/132)
+
+    def test_contrast_and_splice_audit(self):
+        x = np.r_[np.zeros((20,2)),np.ones((20,2))]
+        self.assertEqual(novelty(x,8).argmax(),20)
+        regions = [dict(kind='drop',start=t,end=t+25,confidence=.9) for t in (20,100,170)]
+        audit = audit_structure(regions,[[0,60],[104,200]])
+        self.assertEqual(audit['clipped_drops'],[100])
+        self.assertEqual(audit['omitted_drops'],[100])
+        self.assertEqual(audit['drops'][-1],dict(source=170,output=126))
+        times = np.arange(0,200,5)
+        _,entry,stop = priorities(times,regions,.5)
+        self.assertGreater(entry[5],entry[3])
+        self.assertGreater(stop[5],stop[7])

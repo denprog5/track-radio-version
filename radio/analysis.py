@@ -1,6 +1,7 @@
 """Score sections on an approximate musical grid. All times are source seconds."""
 import math
 import numpy as np
+from .structure import classify, priorities
 
 RATE = 8000
 FPS = 100
@@ -47,6 +48,15 @@ def rhythm(bands):
     if abs(bpm - round(bpm)) < .035:
         bpm = round(bpm)
         period = 6000 / bpm
+    # Resolve half-time estimates only with strong independent bass pulses.
+    if bpm <= 90:
+        low = np.linalg.norm(bands[:,:3],axis=1)
+        low -= low.mean()
+        half, whole = round(period/2), round(period)
+        half_score = low[:-half] @ low[half:]
+        if half_score > .5*(low @ low) and half_score > .9*(low[:-whole] @ low[whole:]):
+            bpm *= 2
+            period /= 2
     phase = np.rint(np.arange(len(x)) % period).astype(int) % round(period)
     histogram = np.bincount(phase, weights=flux, minlength=round(period))
     offset = int(np.argmax(histogram + np.roll(histogram, 1) + np.roll(histogram, -1)))
@@ -91,15 +101,18 @@ def describe(bands, times):
     return quality, energy, similarity
 
 
-def plan(times, q, energy, similarity, target, locked, join):
+def core_mask(q):
+    core = q >= max(.45, np.percentile(q,75))
+    return core if core.any() else np.ones(len(q),dtype=bool)
+
+
+def plan(times, q, energy, similarity, target, locked, join, structure, beat):
     count = len(q)
     total = times[-1] - times[0]
     if total <= min(220, target + 10):
         return [dict(segments=[[float(times[0]), float(times[-1])]], score=1., coverage=1.)]
     duration = np.diff(times)
-    core = (q >= max(.45, np.percentile(q, 75)))
-    if not core.any():
-        core[:] = True
+    core = core_mask(q)
     candidates = []
     # Prefix sums give constant cost per candidate, independent of track length.
     mass = np.r_[0., np.cumsum(duration * q)]
@@ -137,7 +150,10 @@ def plan(times, q, energy, similarity, target, locked, join):
     split = i != j
     level = np.log(energy + .01)
     penalty += split * (.092 + .14 * np.abs(level[i-1] - level[j % count]))
-    score = avg*.64 + coverage*.41 + kept*.09 + intro + outro - penalty
+    value,entry,exit_cost = priorities(times,structure,beat)
+    penalty += entry[a]+exit_cost[b]+split*(exit_cost[i]+entry[j])
+    form = value[i]-value[a] + value[b]-value[j]
+    score = avg*.64 + coverage*.57 + kept*.09 + intro + outro + form - penalty
     result = []
     for k in np.argsort(-score):
         if not 160 <= length[k] <= 300:
@@ -232,20 +248,35 @@ def analyze(samples, target=210, join=True):
     locked = confidence >= .38
     times = grid(bands, bpm, phase, start, end, locked)
     q, energy, sim = describe(bands, times)
-    choices = plan(times, q, energy, sim, target, locked, join)
     intro = drum_intro(bands,bpm,phase,start,end) if locked and end-start > 160 else start
     tail = decay_end(samples,start,end) if end-start > 160 else end
+    structure = classify(bands,FPS,bpm,phase,confidence,start,end,intro,tail)
+    choices = plan(times, q, energy, sim, target, locked, join, structure, 60/bpm)
+    drum_end = next((r['start'] for r in structure if r['kind']=='drum_outro'),end)
+    core = core_mask(q)
     for choice in choices:
         segments = choice['segments']
         spare = sum(b-a for a,b in segments)-160
         if 0 < intro-segments[0][0] <= spare and intro < segments[0][1]-1:
             spare -= intro-segments[0][0]
             segments[0][0] = intro
+        # A short edit may not have enough spare time for the whole outro.
+        # Remove whole bars only, keeping at least 160 s of the original.
+        if segments[-1][1] > drum_end and spare > 0:
+            bar = 240/bpm
+            trim = min(segments[-1][1]-drum_end,math.floor(spare/bar)*bar)
+            if trim > .1 and segments[-1][1]-trim > segments[-1][0]+1:
+                segments[-1][1] = round(segments[-1][1]-trim,4)
+                spare -= trim
         if 0 < segments[-1][1]-tail <= spare and tail > segments[-1][0]+1:
             segments[-1][1] = tail
+        # Recompute after edge adjustments, including fractional phrase overlaps.
+        kept = sum(np.maximum(0,np.minimum(times[1:],b)-np.maximum(times[:-1],a))
+                   for a,b in segments)
+        choice['coverage'] = round(float(kept[core].sum()/np.diff(times)[core].sum()),3)
     wave = [int(100 * np.sqrt(part.mean()/peak)) for part in np.array_split(env, min(320, len(env)))]
     return dict(duration=round(seconds, 4), active_end=round(end,4),
-                intro_end=round(intro,4), decay_end=round(tail,4),
+                intro_end=round(intro,4), decay_end=round(tail,4), structure=structure,
                 bpm=bpm, beat_confidence=round(confidence, 3),
                 waveform=wave, sections=[dict(start=round(float(a), 3), end=round(float(b), 3),
                 interest=round(float(v), 3)) for a,b,v in zip(times, times[1:], q)],
