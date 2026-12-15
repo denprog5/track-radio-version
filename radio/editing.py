@@ -3,51 +3,46 @@ import hashlib
 import json
 
 from .batch import validate
+from .analysis import in_breakdown
 
 
-def points(report):
+def points(report,side):
     markers = {0.,report['duration']}
     for row in report['structure'] + report['sections']:
         markers.update((row['start'],row['end']))
+    if side==0:
+        markers = {t for t in markers if not in_breakdown(t,report['structure'])}
     return sorted(markers)
 
 
 def moved(spans, edge, seconds, duration, markers=()):
-    result = [list(pair) for pair in spans]
-    i,side = edge
-    a,b = result[i]
-    allowance = 300-sum(y-x for k,(x,y) in enumerate(result) if k!=i)
+    (a,b), = spans
+    _,side = edge
     if side == 0:
-        lower = max(b-allowance,result[i-1][1]+.051 if i else 0.)
+        lower = max(b-300,0.)
         upper = b-.5
     else:
         lower = a+.5
-        upper = min(a+allowance,result[i+1][0]-.051 if i+1<len(result) else duration)
+        upper = min(a+300,duration)
     valid = [t for t in markers if lower <= t <= upper]
     if markers and not valid:
-        return result
+        return spans
     value = min(valid,key=lambda t:abs(t-seconds)) if valid else min(upper,max(lower,seconds))
-    result[i][side] = round(value,5)
+    result = [[a,b]]
+    result[0][side] = round(value,5)
     validate(result,duration)
     return result
 
 
 def output_to_source(segments, seconds):
-    for a,b in segments:
-        if seconds < b-a:
-            return a+seconds
-        seconds -= b-a
-    return segments[-1][1]
+    (a,b), = segments
+    return min(a+seconds,b)
 
 
 def source_to_output(segments, seconds):
     """Return None for a click in a section omitted from the radio edit."""
-    offset = 0.
-    for a,b in segments:
-        if a <= seconds < b:
-            return offset+seconds-a
-        offset += b-a
-    return None
+    (a,b), = segments
+    return seconds-a if a<=seconds<b else None
 
 
 def draft_key(path):
@@ -79,6 +74,8 @@ class Draft:
         return self.manual or report['alternatives'][0]['segments']
 
     def set(self,segments,remember=True):
+        if segments is not None:
+            validate(segments,float('inf'))
         if self.manual==segments:
             return
         if remember:

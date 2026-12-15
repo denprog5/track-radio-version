@@ -60,11 +60,25 @@ class Structure(unittest.TestCase):
         q[7:10] = .87
         q[18:22] = .9
         roles = [dict(kind='drop',start=t,end=t+27,confidence=.9) for t in (55,225)]
-        plans = plan(times,q,np.ones_like(q),np.eye(len(q)),210,True,False,roles,.44)
+        plans = plan(times,q,210,roles,.44)
         a,b = plans[0]['segments'][0]
         self.assertLess(a,55)
         self.assertGreaterEqual(b,308)
         self.assertTrue(240 < b-a <= 280)
+
+    def test_continuous_choices_cannot_start_inside_breakdown(self):
+        times = np.arange(0,421,14.)
+        q = np.full(len(times)-1,.12)
+        q[2:10] = .94
+        q[21:29] = .96
+        roles = [dict(kind='breakdown',start=155,end=249,confidence=.9)]
+        for target in (160,210,220,280,300):
+            choices = plan(times,q,target,roles,.43)
+            self.assertTrue(choices)
+            for variant in choices:
+                (a,b), = variant['segments']
+                self.assertFalse(155<a<249)
+                self.assertTrue(160<=b-a<=300)
 
     def test_arrangements(self):
         for bpm in (120,128,140,165,174):

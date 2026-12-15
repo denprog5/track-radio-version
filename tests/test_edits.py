@@ -1,3 +1,4 @@
+import json
 import tempfile
 import time
 import unittest
@@ -11,22 +12,26 @@ from PySide6.QtWidgets import QApplication
 
 from radio.audio import ffmpeg
 from radio.batch import process
-from radio.editing import moved,output_to_source,source_to_output
+from radio.editing import draft_key,moved,output_to_source,source_to_output,points
 from radio.gui import Window
 
 
 class Editing(unittest.TestCase):
     def test_move_clamps_and_snap(self):
-        source = [[20,90],[110,285]]
+        source = [[20,90]]
         self.assertEqual(moved(source,(0,0),4,500,[0,10,20])[0],[0,90])
         self.assertEqual(moved(source,(0,0),4.8,500)[0],[4.8,90])
-        self.assertLess(moved(source,(0,1),120,500)[0][1],110)
-        self.assertEqual(moved(source,(1,1),500,500)[1],[110,340])
-        self.assertEqual(output_to_source(source,70),110)
-        self.assertEqual(output_to_source(source,75),115)
-        self.assertEqual(source_to_output(source,115),75)
+        self.assertEqual(moved(source,(0,1),120,500),[[20,120]])
+        self.assertEqual(moved(source,(0,1),500,500),[[20,320]])
+        self.assertEqual(output_to_source(source,70),90)
+        self.assertEqual(output_to_source(source,75),90)
+        self.assertEqual(source_to_output(source,65),45)
         self.assertIsNone(source_to_output(source,95))
-        self.assertEqual(source,[[20,90],[110,285]])
+        self.assertEqual(source,[[20,90]])
+        report = dict(duration=300,structure=[dict(kind='breakdown',start=100,end=180)],
+                      sections=[dict(start=110,end=130)])
+        self.assertEqual(points(report,0),[0,100,180,300])
+        self.assertIn(110,points(report,1))
 
     def setUp(self):
         self.app = QApplication.instance() or QApplication([])
@@ -122,14 +127,14 @@ class Editing(unittest.TestCase):
         self.assertEqual(events,[])
         self.assertAlmostEqual(w.player.position(),2500,delta=100)
         self.assertAlmostEqual(w.cursor_seconds,2.5,delta=.03)
-        w.edit([[1,4],[6,9]])
+        w.edit([[6,9]])
         w.preview.click()
         self.wait(lambda:w.player.isPlaying() and not w.tasks)
-        self.assertEqual(w.playing_edit,[[1,4],[6,9]])
+        self.assertEqual(w.playing_edit,[[6,9]])
         events.clear()
         w.seek(7)
         self.assertTrue(w.player.isPlaying())
-        self.assertAlmostEqual(w.player.position(),4000,delta=100)
+        self.assertAlmostEqual(w.player.position(),1000,delta=100)
         self.assertEqual(events,[])
         w.seek(5)
         self.wait(lambda:w.player.isPlaying())
@@ -172,6 +177,41 @@ class Editing(unittest.TestCase):
         w.reanalyze()
         self.wait(lambda:not w.tasks)
         self.assertIsNone(w.draft().manual)
+
+    def test_skip_tracks_and_remember_selection_during_analysis(self):
+        self.track('Band - A.wav')
+        self.track('Band - B.wav')
+        w = self.open()
+        self.assertEqual(w.included,{0,1})
+        w.table.item(0,0).setCheckState(Qt.Unchecked)
+        self.assertEqual(w.included,{1})
+        self.assertFalse(w.apply.isEnabled())
+        w.target.setCurrentIndex(3)
+        w.go.click()
+        self.wait(lambda:not w.tasks)
+        self.assertEqual(w.included,{1})
+        self.assertNotIn('output',w.rows[0])
+        self.assertEqual([x.stem for x in (self.root/'Radio').glob('*.mp3')],['Band - B'])
+        w.all_tracks.click()
+        self.assertEqual(w.included,{0,1})
+        w.all_tracks.click()
+        self.assertFalse(w.go.isEnabled())
+        self.assertFalse(w.apply.isEnabled())
+        w.all_tracks.click()
+        self.assertTrue(w.go.isEnabled())
+
+    def test_old_split_draft_falls_back_to_one_editable_range(self):
+        path = self.track('Band - Old.wav')
+        stat = path.stat()
+        self.settings.setValue(draft_key(path),json.dumps(
+            dict(stamp=[stat.st_size,stat.st_mtime_ns],segments=[[0,3],[6,10]])))
+        w = self.open()
+        self.assertIsNone(w.draft().manual)
+        self.assertEqual(w.wave.report['segments'],[[0.,10.]])
+        w.snap.setChecked(False)
+        w.seek(1.5)
+        w.mark_in.click()
+        self.assertEqual(w.wave.report['segments'],[[1.5,10.]])
 
     def test_silence_mode_does_not_destroy_manual_edits(self):
         self.track('Band - Test.wav')

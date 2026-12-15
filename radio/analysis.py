@@ -97,8 +97,7 @@ def describe(bands, times):
     motion = np.array([np.linalg.norm(c[:, 3:10].std(0)) for c in chunks])
     quality = (.24*scale(energy) + .36*scale(tone) + .16*scale(shape.sum(1))
                + .16*scale(motion) + .08*scale(means[:, :3].sum(1)))
-    similarity = np.clip(shape @ shape.T, 0, 1)
-    return quality, energy, similarity
+    return quality
 
 
 def core_mask(q):
@@ -106,7 +105,12 @@ def core_mask(q):
     return core if core.any() else np.ones(len(q),dtype=bool)
 
 
-def plan(times, q, energy, similarity, target, locked, join, structure, beat):
+def in_breakdown(position, structure):
+    t = round(float(position),4)
+    return any(s['kind']=='breakdown' and s['start'] < t < s['end'] for s in structure)
+
+
+def plan(times, q, target, structure, beat):
     count = len(q)
     total = times[-1] - times[0]
     if total <= min(240, target + 12):
@@ -118,32 +122,21 @@ def plan(times, q, energy, similarity, target, locked, join, structure, beat):
     mass = np.r_[0., np.cumsum(duration * q)]
     peaks = np.r_[0., np.cumsum(duration * core)]
     best = int(q.argmax())
+    # Keep a continuous source range. Apply the exclusion before ranking so
+    # even the optional near-target choice cannot start halfway through a lull.
+    earliest = np.searchsorted(times,times+160)
+    latest = np.searchsorted(times,times+300,side='right')
     for a in range(count):
-        for b in range(a + 1, count + 1):
-            length = times[b] - times[a]
-            if length < 160:
-                continue
-            if length <= 300:
-                candidates.append((a, b, b, b))
-            if length > 900 or (length>300 and not (locked and join)):
-                break
-            if not (locked and join) or length < 185:
-                continue
-            for i in range(a + 3, min(a + 21, b - 3)):
-                if times[i] - times[a] > 255:
-                    break
-                j0 = np.searchsorted(times, times[i] + length - 300)
-                j1 = np.searchsorted(times, times[i] + length - 160, side='right')
-                for j in range(max(i+2, j0), min(b-2, j1)):
-                    if similarity[i, j] > .96 and similarity[i-1, j-1] > .94:
-                        candidates.append((a, i, j, b))
+        if in_breakdown(times[a],structure):
+            continue
+        candidates.extend((a,b) for b in range(earliest[a],latest[a]))
     if not candidates:
         raise ValueError("Не удалось выбрать границы")
-    a, i, j, b = np.array(candidates).T
-    length = times[i]-times[a] + times[b]-times[j]
-    avg = (mass[i]-mass[a] + mass[b]-mass[j]) / length
-    coverage = (peaks[i]-peaks[a] + peaks[b]-peaks[j]) / peaks[-1]
-    kept = ((a <= best) & (best < i)) | ((j <= best) & (best < b))
+    a, b = np.array(candidates).T
+    length = times[b]-times[a]
+    avg = (mass[b]-mass[a]) / length
+    coverage = (peaks[b]-peaks[a]) / peaks[-1]
+    kept = (a <= best) & (best < b)
     # Prefer starts with a little runway and a natural exit.
     intro = (a == 0)*.035 + (a > 0)*np.maximum(q[a] - q[a-1], 0)*.08
     outro = (b == count)*.045 + (1 - q[b-1])*.035
@@ -151,12 +144,9 @@ def plan(times, q, energy, similarity, target, locked, join, structure, beat):
     # Length is a tie-breaker within a musical phrase. Penalise excess
     # beyond 4:40 steeply, independent of the requested target.
     penalty = .00055*miss + .00045*np.maximum(0,miss-30) + .008*np.maximum(0,length-280)
-    split = i != j
-    level = np.log(energy + .01)
-    penalty += split * (.14 + .14 * np.abs(level[i-1] - level[j % count]))
     value,entry,exit_cost = priorities(times,structure,beat)
-    penalty += entry[a]+exit_cost[b]+split*(exit_cost[i]+entry[j])
-    form = value[i]-value[a] + value[b]-value[j]
+    penalty += entry[a]+exit_cost[b]
+    form = value[b]-value[a]
     score = avg*.52 + coverage*.57 + kept*.09 + intro + outro + form - penalty
     valid = np.flatnonzero((length>=160) & (length<=300))
     ranked = valid[np.argsort(-score[valid])[:5]]
@@ -167,10 +157,7 @@ def plan(times, q, energy, similarity, target, locked, join, structure, beat):
             ranked[-1] = close[np.argmax(score[close])]
     result = []
     for k in ranked:
-        sections = [[times[a[k]], times[i[k]]]]
-        if split[k]:
-            sections.append([times[j[k]], times[b[k]]])
-        result.append(dict(segments=np.round(sections, 4).tolist(),
+        result.append(dict(segments=[[round(float(times[a[k]]),4),round(float(times[b[k]]),4)]],
                            score=round(float(score[k]), 4), coverage=round(float(coverage[k]), 3)))
     return result
 
@@ -258,7 +245,7 @@ def audible_bounds(samples):
     return start,end,env
 
 
-def analyze(samples, target=210, join=True, trim_only=False):
+def analyze(samples, target=210, trim_only=False):
     seconds = len(samples) / RATE
     if seconds < 1:
         raise ValueError("Слишком короткий сигнал")
@@ -270,7 +257,7 @@ def analyze(samples, target=210, join=True, trim_only=False):
     bpm, phase, confidence = rhythm(bands)
     locked = confidence >= .38
     times = grid(bands, bpm, phase, start, end, locked)
-    q, energy, sim = describe(bands, times)
+    q = describe(bands, times)
     intro = drum_intro(bands,bpm,phase,start,end) if locked and end-start > 160 else start
     tail = decay_end(samples,start,end) if end-start > 160 else end
     structure = classify(bands,FPS,bpm,phase,confidence,start,end,intro,tail)
@@ -279,13 +266,14 @@ def analyze(samples, target=210, join=True, trim_only=False):
             raise ValueError('После удаления тишины остаётся больше 5 минут. Выберите обычный монтаж')
         choices = [dict(segments=[[start,end]],score=1.,coverage=1.)]
     else:
-        choices = plan(times, q, energy, sim, target, locked, join, structure, 60/bpm)
+        choices = plan(times,q,target,structure,60/bpm)
     drum_end = next((r['start'] for r in structure if r['kind']=='drum_outro'),end)
     core = core_mask(q)
     for choice in ([] if trim_only else choices):
         segments = choice['segments']
         spare = sum(b-a for a,b in segments)-160
-        if 0 < intro-segments[0][0] <= spare and intro < segments[0][1]-1:
+        if (0 < intro-segments[0][0] <= spare and intro < segments[0][1]-1
+                and not in_breakdown(intro,structure)):
             spare -= intro-segments[0][0]
             segments[0][0] = intro
         # A short edit may not have enough spare time for the whole outro.

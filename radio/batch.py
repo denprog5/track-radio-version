@@ -37,15 +37,12 @@ def parse_segments(value):
 
 
 def validate(segments, duration):
-    last = -1.
-    length = 0.
-    if not 1 <= len(segments) <= 8:
-        raise ValueError('Нужно от 1 до 8 интервалов')
-    for a,b in segments:
-        if not (math.isfinite(a+b) and 0 <= a < b <= duration+.001 and a >= last+.05 and b-a >= .5):
-            raise ValueError('Проверьте границы и порядок интервалов')
-        length += b-a
-        last = b
+    if len(segments)!=1:
+        raise ValueError('Выберите один непрерывный отрезок')
+    a,b = segments[0]
+    if not (math.isfinite(a+b) and 0 <= a < b <= duration+.001 and b-a >= .5):
+        raise ValueError('Проверьте границы отрезка')
+    length = b-a
     if length > 300.0001:
         raise ValueError('Результат длиннее 5 минут')
     return length
@@ -61,8 +58,6 @@ def warnings(report):
         result.append('long_edit')
     if report['duration']-length > 5 and report['beat_confidence'] < .38:
         result.append('weak_beat')
-    if len(report['segments']) > 1:
-        result.append('check_join')
     if report['coverage'] < .65:
         result.append('missed_highlights')
     if report['audit']['strongest_omitted']:
@@ -100,12 +95,9 @@ def audit(sections, segments):
         for label, edge in [('start', included[:2]),('end', included[-2:])]:
             if max(s['interest'] for s in edge) < .32*best[0]['interest']:
                 weak.append(label)
-    joins = []
-    for a,b in segments[:-1]:
-        joins.append(round((joins[-1] if joins else 0)+b-a,3))
     return dict(highlights=best[:3], omitted=outside[:3], weak_edges=weak,
                 strongest_omitted=bool(outside and (not best or
-                outside[0]['interest'] > best[0]['interest']+.05)), joins_at=joins)
+                outside[0]['interest'] > best[0]['interest']+.05)), joins_at=[])
 
 
 def sidecar(dest):
@@ -123,7 +115,7 @@ def save_report(report):
         tmp.unlink(missing_ok=True)
 
 
-def process(path, output=None, target=210, choice=1, segments=None, join=True,
+def process(path, output=None, target=210, choice=1, segments=None,
             preview=False, force=False, prepared=None, use_edits=False,trim_only=False):
     started = perf_counter()
     path = Path(path).resolve(strict=True)
@@ -140,7 +132,9 @@ def process(path, output=None, target=210, choice=1, segments=None, join=True,
                               [str(path),stat.st_size,stat.st_mtime_ns],float('inf'))
     if trim_only and (segments is not None or choice!=1 or use_edits):
         raise ValueError('В режиме удаления тишины нельзя задать другой монтаж')
-    options = dict(target=target, choice=choice, manual=segments, join=join,trim_only=trim_only)
+    if segments is not None:
+        validate(segments,float('inf'))
+    options = dict(target=target, choice=choice, manual=segments,trim_only=trim_only)
     key = [VERSION, str(path), stat.st_size, stat.st_mtime_ns, options]
     if prepared and prepared['key'][:4] != key[:4]:
         raise ValueError('Оригинал изменился. Откройте его заново')
@@ -162,14 +156,14 @@ def process(path, output=None, target=210, choice=1, segments=None, join=True,
                         return dict(old, cached=True, elapsed=round(perf_counter()-started,3))
                 except (ValueError, KeyError, TypeError):
                     pass
-    if prepared and all(prepared['key'][-1][k]==options[k] for k in ('target','join','trim_only')):
+    if prepared and all(prepared['key'][-1][k]==options[k] for k in ('target','trim_only')):
         fields = ('duration','active_start','active_end','trimmed_silence','intro_end','decay_end','structure','bpm',
                   'beat_confidence','waveform','sections','alternatives')
         report = {k:prepared[k] for k in fields}
         gain = prepared['source_gain_db']
     else:
         samples, gain = read_source(path)
-        report = analyze(samples, target, join,trim_only)
+        report = analyze(samples, target, trim_only=trim_only)
         del samples
     report['source_gain_db'] = gain
     if segments is None:

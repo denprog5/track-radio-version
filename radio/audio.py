@@ -189,22 +189,13 @@ def fades(segments, active_end, decay_end, active_start=0):
 
 
 def render(path, dest, segments, envelope, gain):
-    # Overlap the lead-in before each downbeat, keeping the beat interval intact.
-    num = len(segments)
-    filters = ['[0:a:0]asetpts=N/SR/TB,asplit='+str(num)+''.join(f'[a{k}]' for k in range(num))]
-    length = 0.
-    for k,(a,b) in enumerate(segments):
-        lead = .045 if k else 0
-        filters.append(f'[a{k}]atrim=start={a-lead:.6f}:end={b},asetpts=PTS-STARTPTS[p{k}]')
-        if k:
-            filters.append(f'[s{k-1}][p{k}]acrossfade=d={lead}:c1=tri:c2=tri[s{k}]')
-        else:
-            filters.append('[p0]anull[s0]')
-        length += b-a
+    (a,b), = segments
+    length = b-a
     fade_in, fade_out = envelope['in_seconds'], envelope['out_seconds']
-    filters.append(f'[s{num-1}]volume={gain}dB,afade=t=in:d={fade_in},afade=t=out:st={length-fade_out:.6f}:d={fade_out}[out]')
+    filters = (f'[0:a:0]asetpts=N/SR/TB,atrim=start={a:.6f}:end={b},asetpts=PTS-STARTPTS,'
+               f'volume={gain}dB,afade=t=in:d={fade_in},afade=t=out:st={length-fade_out:.6f}:d={fade_out}[out]')
     ffmpeg('-v','error','-xerror','-threads',1,'-i',path,'-filter_complex_threads',1,
-           '-filter_complex',';'.join(filters),'-map','[out]','-map_metadata',-1,'-map_chapters',-1,
+           '-filter_complex',filters,'-map','[out]','-map_metadata',-1,'-map_chapters',-1,
            '-ac',2,'-ar',44100,'-c:a','libmp3lame','-b:a','320k','-y',dest)
     return length
 

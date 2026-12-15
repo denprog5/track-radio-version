@@ -53,7 +53,7 @@ ROLES = {'main':('Основа','#a4abb4'), 'intro':('Вступление','#97
          'buildup':('Разгон','#ff987e'), 'drop':('Дроп',MINT)}
 REASONS = dict(edge_silence='Тишина на краю',clipped_drop='Срезан дроп',no_drop_kept='Дроп вне монтажа',
                short_source='Короткий оригинал',too_short='Слишком коротко',long_edit='Длинная версия',
-               weak_beat='Нестабильный ритм',check_join='Проверить стык',missed_highlights='Часть пиков вне монтажа',
+               weak_beat='Нестабильный ритм',missed_highlights='Часть пиков вне монтажа',
                strongest_omitted='Пик вне монтажа',weak_edges='Проверить края',
                missing_artist='Нет исполнителя',silence='Есть пауза',peak_over_0='Пик выше 0 dBTP',low_level='Низкий уровень')
 
@@ -173,7 +173,7 @@ class Wave(QWidget):
 
     def move_handle(self,event):
         t = event.position().x()*self.report['duration']/self.width()
-        markers = points(self.report) if self.snap and not event.modifiers() & Qt.AltModifier else ()
+        markers = points(self.report,self.drag[1]) if self.snap and not event.modifiers() & Qt.AltModifier else ()
         spans = moved(self.original,self.drag,t,self.report['duration'],markers)
         self.report['segments'] = spans
         self.editing.emit(spans)
@@ -242,7 +242,9 @@ class Window(QMainWindow):
         self.resize(1100,770)
         self.setMinimumSize(920,675)
         self.paths = []
+        self.included = set()
         self.rows = {}
+        self.completed = {}
         self.settings = settings or QSettings('TrackRadioVersion','Editor')
         self.drafts = {}
         self.tasks = set()
@@ -288,17 +290,18 @@ class Window(QMainWindow):
         controls = QHBoxLayout()
         self.count = label('Очередь','heading')
         controls.addWidget(self.count)
+        controls.addSpacing(10)
+        self.all_tracks = QCheckBox('Все')
+        self.all_tracks.setToolTip('Выбрать все треки для экспорта или снять выбор')
+        self.all_tracks.clicked.connect(self.select_all_tracks)
+        self.all_tracks.hide()
+        controls.addWidget(self.all_tracks)
         controls.addStretch()
         self.trim = QCheckBox('Только тишина')
         self.trim.setToolTip('Оставить всю музыку и паузы внутри трека · до 5:00')
         self.trim.toggled.connect(self.reanalyze)
         controls.addWidget(self.trim)
         controls.addSpacing(10)
-        self.join = QCheckBox('Умный стык')
-        self.join.setChecked(True)
-        self.join.setToolTip('Разрешить один стык между похожими фразами')
-        controls.addWidget(self.join)
-        controls.addSpacing(12)
         controls.addWidget(label('Ориентир'))
         self.target = QComboBox()
         for value in (180,200,210,220,240,270):
@@ -306,7 +309,6 @@ class Window(QMainWindow):
         self.target.setCurrentIndex(2)
         self.target.setToolTip('Гибкая длительность · автоматически до 5:00')
         self.target.currentIndexChanged.connect(self.reanalyze)
-        self.join.toggled.connect(self.reanalyze)
         controls.addWidget(self.target)
         self.go = button('Сделать радио', self.start_batch, True)
         controls.addWidget(self.go)
@@ -339,6 +341,7 @@ class Window(QMainWindow):
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.table.setShowGrid(False)
         self.table.itemSelectionChanged.connect(self.detail)
+        self.table.itemChanged.connect(self.track_checked)
         self.table.hide()
         body.addWidget(self.table,1)
         self.card = QFrame()
@@ -381,9 +384,8 @@ class Window(QMainWindow):
         self.clock.setMinimumWidth(54)
         self.preview = button('▶  Радио',lambda:self.listen_edit())
         self.preview.setToolTip('Прослушать выбранный монтаж с затуханиями')
-        self.junction = button('▶  Стык',lambda:self.listen_edit(True))
         self.folder = button('Папка',self.open_result)
-        for widget in (self.play,self.clock,self.preview,self.junction):
+        for widget in (self.play,self.clock,self.preview):
             actions.addWidget(widget)
         actions.addStretch()
         for widget in (self.variant,self.apply,self.folder):
@@ -510,6 +512,7 @@ class Window(QMainWindow):
         self.rows.clear()
         self.drafts.clear()
         self.paths = paths
+        self.included = set(range(len(paths)))
         self.index = {p:i for i,p in enumerate(paths)}
         self.table.setRowCount(0)
         self.table.setRowCount(len(paths))
@@ -517,25 +520,70 @@ class Window(QMainWindow):
             for j,text in enumerate((p.stem,'—','—','—','В очереди')):
                 item = QTableWidgetItem(text)
                 item.setToolTip(str(p))
+                if j==0:
+                    item.setCheckState(Qt.Checked)
                 self.table.setItem(i,j,item)
-        self.count.setText(f'Треки  ·  {len(paths)}')
+        self.all_tracks.setVisible(bool(paths))
+        self.update_selection()
         self.empty.setVisible(not paths)
         self.table.setVisible(bool(paths))
         self.card.hide()
         self.progress.setValue(0)
         self.status.setText('Готово к обработке' if paths else 'Нет аудиофайлов')
 
+    def track_checked(self,item):
+        if item.column()!=0:
+            return
+        row = item.row()
+        checked = item.checkState()==Qt.Checked
+        if checked == (row in self.included):
+            return
+        if checked:
+            self.included.add(row)
+        else:
+            self.included.discard(row)
+        self.update_selection()
+
+    def select_all_tracks(self,checked):
+        self.included = set(range(len(self.paths))) if checked else set()
+        for i in range(len(self.paths)):
+            self.table.item(i,0).setCheckState(Qt.Checked if checked else Qt.Unchecked)
+        self.update_selection()
+
+    def update_selection(self):
+        count = len(self.included)
+        self.count.setText(f'Треки  ·  {count}/{len(self.paths)}' if self.paths else 'Очередь')
+        self.all_tracks.setChecked(bool(count) and count==len(self.paths))
+        if self.busy!='export':
+            if not count:
+                self.queued = False
+                self.go.setText('Сделать радио')
+            self.go.setEnabled(bool(count) and self.busy!='search')
+        self.update_single()
+
+    def update_single(self):
+        r = self.current()
+        enabled = not self.busy and self.table.currentRow() in self.included and 'segments' in r
+        saved = enabled and 'output' in r and self.draft().spans(r)==r['segments']
+        self.apply.setEnabled(bool(enabled and not saved))
+
     def lock(self, mode):
+        if (self.busy=='export') != (mode=='export'):
+            for i in range(len(self.paths)):
+                item = self.table.item(i,0)
+                flags = item.flags()
+                item.setFlags(flags & ~Qt.ItemIsUserCheckable if mode=='export'
+                              else flags | Qt.ItemIsUserCheckable)
         self.busy = mode
         for widget in (self.open_file,self.open_dir,self.home_button,self.trim):
             widget.setEnabled(not mode)
-        for widget in (self.join,self.target):
-            widget.setEnabled(not mode and not self.trim.isChecked())
-        self.go.setEnabled(bool(self.paths) and mode!='search')
+        self.all_tracks.setEnabled(mode not in ('export','search'))
+        self.target.setEnabled(not mode and not self.trim.isChecked())
+        self.go.setEnabled(bool(self.included) and mode!='search')
         self.go.setText('Остановить' if mode=='export' else 'Сделать радио')
         self.wave.editable = mode not in ('export','search') and not self.trim.isChecked()
         self.variant.setEnabled(self.wave.editable)
-        self.apply.setEnabled(not mode and 'segments' in self.current())
+        self.update_single()
         for widget in (self.mark_in,self.mark_out,self.reset,self.undo):
             widget.setEnabled(self.wave.editable)
 
@@ -564,7 +612,8 @@ class Window(QMainWindow):
             self.status.setText('Завершаю текущие треки…')
             return
         indices = [self.table.currentRow()] if single else range(len(self.paths))
-        paths = [self.paths[i] for i in indices if i in self.rows and 'segments' in self.rows[i]]
+        paths = [self.paths[i] for i in indices if i in self.included
+                 and i in self.rows and 'segments' in self.rows[i]]
         if not paths:
             self.status.setText('Нет треков для экспорта')
             return
@@ -574,22 +623,23 @@ class Window(QMainWindow):
 
     def start_work(self, paths, preview):
         self.stop.clear()
-        target,join = self.target.currentData(),self.join.isChecked()
+        target = self.target.currentData()
         trim_only = self.trim.isChecked()
         self.progress.setRange(0,len(paths))
         self.progress.setValue(0)
         self.status.setText('Анализ…' if preview else 'Экспорт…')
         overrides = {}
+        self.completed = {}
         if not preview:
             for path in paths:
                 i = self.index[path]
                 overrides[path] = dict(segments=None if trim_only else self.drafts[i].manual,prepared=self.rows[i])
         def done():
             self.lock(False)
-            errors = sum(r['status']=='error' for r in self.rows.values())
-            saved = sum('output' in r for r in self.rows.values())
-            review = sum(r['status']=='review' for r in self.rows.values())
-            title = f'Проанализировано {len(self.rows)-errors}' if preview else f'Сохранено {saved}'
+            errors = sum(r['status']=='error' for r in self.completed.values())
+            saved = sum('output' in r for r in self.completed.values())
+            review = sum(r['status']=='review' for r in self.completed.values())
+            title = f'Проанализировано {len(self.completed)-errors}' if preview else f'Сохранено {saved}'
             self.status.setText(f'{title}    ·    Прослушать {review}    ·    Ошибки {errors}')
             if self.wave.drag is None:
                 self.draw_variant()
@@ -597,11 +647,12 @@ class Window(QMainWindow):
                 self.queued = False
                 self.start_batch()
         self.task(lambda:run(paths,stop=self.stop,preview=preview,target=target,
-                             join=join,trim_only=trim_only,per_file=overrides),self.received,done)
+                             trim_only=trim_only,per_file=overrides),self.received,done)
 
     def received(self,r):
         i = self.index[Path(r['source'])]
         self.rows[i] = r
+        self.completed[i] = r
         if 'segments' in r:
             if i not in self.drafts or self.drafts[i].source!=r['key'][1:4]:
                 self.drafts[i] = Draft(r,self.settings)
@@ -679,15 +730,15 @@ class Window(QMainWindow):
         self.variant.blockSignals(False)
         self.reset.setEnabled(self.wave.editable and draft.manual is not None)
         self.undo.setEnabled(self.wave.editable and bool(draft.undo))
-        self.apply.setEnabled(not self.busy and not ('output' in r and spans==r['segments']))
+        self.update_single()
         self.folder.setVisible('output' in r)
-        self.junction.setVisible(len(spans)>1)
         self.describe_edit(spans)
         self.info.setToolTip(' · '.join(REASONS.get(x,x) for x in r['warnings']) if spans==r['segments'] else '')
 
     def describe_edit(self,spans):
-        length = sum(b-a for a,b in spans)
-        text = '  +  '.join(f'{precise(a)} – {precise(b)}' for a,b in spans)
+        (a,b), = spans
+        length = b-a
+        text = f'{precise(a)} – {precise(b)}'
         self.info.setText(f'{text}    ·    {precise(length)}')
         self.info.setStyleSheet('color: '+(GOLD if length>280 or length<160 else MINT))
 
@@ -720,8 +771,7 @@ class Window(QMainWindow):
             return
         r = self.current()
         spans = self.draft().spans(r)
-        i = min(range(len(spans)),key=lambda j:abs(spans[j][side]-self.cursor_seconds))
-        self.edit(moved(spans,(i,side),self.cursor_seconds,r['duration'],points(r) if self.wave.snap else ()))
+        self.edit(moved(spans,(0,side),self.cursor_seconds,r['duration'],points(r,side) if self.wave.snap else ()))
 
     def open_result(self):
         os.startfile(str(Path(self.current()['output']).parent))
@@ -816,14 +866,13 @@ class Window(QMainWindow):
             self.stop_sound()
             self.play_file(self.current()['source'],self.cursor_seconds)
 
-    def listen_edit(self,junction=False):
+    def listen_edit(self):
         self.stop_sound()
         token = self.sound_id
         r = self.current()
         spans = self.draft().spans(r)
-        start = max(0,spans[0][1]-spans[0][0]-6) if junction else 0
         if 'output' in r and spans==r['segments']:
-            self.play_file(r['output'],start,spans)
+            self.play_file(r['output'],0,spans)
             return
         self.rendering = True
         self.play_state()
@@ -836,7 +885,7 @@ class Window(QMainWindow):
             if token==self.sound_id:
                 self.rendering = False
                 self.preview_path = path
-                self.play_file(path,start,spans)
+                self.play_file(path,0,spans)
             else:
                 path.unlink(missing_ok=True)
         def done():

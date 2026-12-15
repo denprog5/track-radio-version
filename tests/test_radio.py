@@ -117,12 +117,14 @@ class IO(unittest.TestCase):
         self.assertEqual(result['qc']['title'],'Мелодия (Alex Remix)')
         self.assertEqual(Path(result['output']).name,'Тест - Мелодия (Alex Remix).mp3')
 
-    def test_manual_join_and_cache(self):
+    def test_manual_range_and_cache(self):
         path = self.create('mp3')
         old = path.read_bytes()
-        opts = dict(segments=[[0,2],[3,5]])
+        with self.assertRaisesRegex(ValueError,'непрерывный'):
+            process(path,segments=[[0,2],[3,5]])
+        opts = dict(segments=[[1,5]])
         r = process(path,**opts)
-        self.assertIn('check_join',r['warnings'])
+        self.assertEqual(r['audit']['joins_at'],[])
         self.assertAlmostEqual(r['qc']['seconds'],4,delta=.1)
         self.assertTrue(process(path,**opts)['cached'])
         output = Path(r['output'])
