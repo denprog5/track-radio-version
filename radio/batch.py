@@ -57,7 +57,7 @@ def warnings(report):
     length = report['length']
     if length < 159.99:
         result.append('short_source' if report['duration'] < 160 else 'too_short')
-    if length > 250:
+    if length > 280:
         result.append('long_edit')
     if report['duration']-length > 5 and report['beat_confidence'] < .38:
         result.append('weak_beat')
@@ -122,7 +122,7 @@ def save_report(report):
 
 
 def process(path, output=None, target=210, choice=1, segments=None, join=True,
-            preview=False, force=False):
+            preview=False, force=False, prepared=None, use_edits=False):
     started = perf_counter()
     path = Path(path).resolve(strict=True)
     if not 160 <= target <= 300 or not 1 <= choice <= 5:
@@ -130,9 +130,16 @@ def process(path, output=None, target=210, choice=1, segments=None, join=True,
     folder = Path(output).resolve() if output else path.parent/'Radio'
     tags, picture = metadata(path)
     base = filename(tags)
-    options = dict(target=target, choice=choice, manual=segments, join=join)
     stat = path.stat()
+    if use_edits and segments is None:
+        from PySide6.QtCore import QSettings
+        from .editing import saved_edit
+        segments = saved_edit(QSettings('TrackRadioVersion','Editor'),
+                              [str(path),stat.st_size,stat.st_mtime_ns],float('inf'))
+    options = dict(target=target, choice=choice, manual=segments, join=join)
     key = [VERSION, str(path), stat.st_size, stat.st_mtime_ns, options]
+    if prepared and prepared['key'][:4] != key[:4]:
+        raise ValueError('Оригинал изменился. Откройте его заново')
     token = hashlib.sha256(json.dumps(key).encode()).hexdigest()[:10]
     def destinations():
         yield folder/(base+'.mp3')
@@ -151,9 +158,16 @@ def process(path, output=None, target=210, choice=1, segments=None, join=True,
                         return dict(old, cached=True, elapsed=round(perf_counter()-started,3))
                 except (ValueError, KeyError, TypeError):
                     pass
-    samples, gain = read_source(path)
-    report = analyze(samples, target, join)
-    del samples
+    if prepared and all(prepared['key'][-1][k]==options[k] for k in ('target','join')):
+        fields = ('duration','active_end','intro_end','decay_end','structure','bpm',
+                  'beat_confidence','waveform','sections','alternatives')
+        report = {k:prepared[k] for k in fields}
+        gain = prepared['source_gain_db']
+    else:
+        samples, gain = read_source(path)
+        report = analyze(samples, target, join)
+        del samples
+    report['source_gain_db'] = gain
     if segments is None:
         if choice > len(report['alternatives']):
             raise ValueError('Нет такого варианта')
@@ -167,6 +181,7 @@ def process(path, output=None, target=210, choice=1, segments=None, join=True,
     length = validate(segments, report['duration'])
     report['fades'] = fades(segments,report['active_end'],report['decay_end'])
     report.update(key=key, source=str(path), tags=tags, segments=segments, coverage=coverage,
+                  manual=options['manual'] is not None,
                   length=round(length,3), cached=False, version=VERSION,
                   audit=audit(report['sections'],segments))
     report['audit'].update(audit_structure(report['structure'],segments))
@@ -210,12 +225,14 @@ def process(path, output=None, target=210, choice=1, segments=None, join=True,
     return report
 
 
-def run(paths, jobs=WORKERS, stop=None, root=None, **options):
+def run(paths, jobs=WORKERS, stop=None, root=None, per_file=None, **options):
     def one(path):
         if stop and stop.is_set():
             return None
         try:
             opts = options.copy()
+            if per_file:
+                opts.update(per_file.get(path,{}))
             if opts.get('output') and root and Path(root).is_dir():
                 opts['output'] = Path(opts['output']) / path.parent.relative_to(Path(root).resolve())
             return process(path, **opts)

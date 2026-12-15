@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from radio.analysis import RATE, analyze
+from radio.analysis import RATE, analyze, plan
 from radio.structure import audit_structure, classify, novelty, priorities
 
 
@@ -23,6 +23,29 @@ def dance_track(bpm, offset=.19):
 
 
 class Structure(unittest.TestCase):
+    def test_extended_breakdown_and_transition(self):
+        # A long pad crosses the bass threshold several times, with no beat return.
+        bands = np.ones((18000,12))
+        for i in range(5000,11000,1000):
+            bands[i:i+500,:3] *= .23
+            bands[i+500:i+1000,:3] *= .36
+        bands[2000:2700,:3] *= .2
+        rows = classify(bands,100,120,0,1,0,180,0,180)
+        self.assertEqual(len([s for s in rows if s['kind']=='transition']),1)
+        self.assertEqual([(s['start'],s['end']) for s in rows if s['kind']=='breakdown'],[(50,110)])
+
+    def test_soft_duration_keeps_drop_and_climax(self):
+        times = np.arange(0,401,14.)
+        q = np.full(len(times)-1,.4)
+        q[7:10] = .87
+        q[18:22] = .9
+        roles = [dict(kind='drop',start=t,end=t+27,confidence=.9) for t in (55,225)]
+        plans = plan(times,q,np.ones_like(q),np.eye(len(q)),210,True,False,roles,.44)
+        a,b = plans[0]['segments'][0]
+        self.assertLess(a,55)
+        self.assertGreaterEqual(b,308)
+        self.assertTrue(240 < b-a <= 280)
+
     def test_arrangements(self):
         for bpm in (120,128,140,165,174):
             with self.subTest(bpm=bpm):

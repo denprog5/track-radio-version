@@ -56,6 +56,31 @@ def rise_length(a, b, treble, activity):
     return 0
 
 
+def merge_lulls(low, smooth):
+    """Keep one quiet passage until the low end really returns."""
+    for a,b in runs(~low):
+        if not a or b == len(low) or b-a > 24:
+            continue
+        # A weak swell in a pad is not a new dance section. A sustained
+        # return, even for one bar, is a meaningful boundary.
+        if b-a <= 3 or (np.median(smooth[a:b]) < -6
+                        and np.count_nonzero(smooth[a:b] > -4) < 3):
+            low[a:b] = True
+    # Use a second threshold at the edges of a long breakdown. A quiet
+    # sustained pad can sit just above the detection threshold for several beats.
+    for a,b in runs(low):
+        if b-a < 24:
+            continue
+        for i in range(a-1,max(-1,a-13),-1):
+            if smooth[i] >= -7:
+                break
+            low[i] = True
+        for i in range(b,min(len(low),b+12)):
+            if smooth[i] >= -7:
+                break
+            low[i] = True
+
+
 def classify(bands, fps, bpm, phase, confidence, start, end, intro, tail):
     """Return a contiguous timeline. A flat or uncertain signal has no invented drops."""
     def region(kind, a, b, certainty, **fields):
@@ -92,9 +117,7 @@ def classify(bands, fps, bpm, phase, confidence, start, end, intro, tail):
         if (post-np.median(bass[i-16:i]) >= 6 and post > -2
                 and change[i] > .6 and post-np.median(bass[i-4:i]) >= 9):
             low[i-4:i] = True
-    for a,b in runs(~low):
-        if a and b<n and b-a <= 3:
-            low[a:b] = True
+    merge_lulls(low,smooth)
 
     for a,b in runs(low):
         if b == n:
@@ -102,7 +125,12 @@ def classify(bands, fps, bpm, phase, confidence, start, end, intro, tail):
         elif a == 0:
             kinds[a:b] = 'intro'
         else:
-            kinds[a:b] = 'break' if b-a < 12 else 'breakdown'
+            if b-a < 8:
+                kinds[a:b] = 'break'
+            elif b-a < 24 and (b-a < 16 or np.median(bass[a:b]) > -16):
+                kinds[a:b] = 'transition'
+            else:
+                kinds[a:b] = 'breakdown'
         certainty[a:b] = np.clip(-np.median(bass[a:b])/20,.45,.95)
         if b+12 > n:
             continue
@@ -161,6 +189,7 @@ def priorities(times, structure, beat):
     starts = np.zeros(len(times))
     stops = np.zeros(len(times))
     reward = np.zeros(len(times))
+    first_drop = True
     for row in structure:
         a,b = row['start'],row['end']
         kind = row['kind']
@@ -174,9 +203,13 @@ def priorities(times, structure, beat):
         # Value the approach and the first four bars more than a continuation.
         before = max(times[0],a-8*beat)
         after = min(b,a+16*beat)
-        reward += .085*row['confidence']*np.clip((times-before)/(after-before),0,1)
+        # The first full statement of the theme gives context to its reprise.
+        weight = .15 if first_drop else .11
+        first_drop = False
+        reward += weight*row['confidence']*np.clip((times-before)/(after-before),0,1)
         starts[(times > a+.5*beat) & (times < b-beat)] += .105
         stops[(times > a-beat) & (times < after-beat)] += .125
+        stops[(times >= after-beat) & (times < b-beat)] += .075
     return reward,starts,stops
 
 

@@ -12,7 +12,7 @@ for pattern in ('numpy-*.dist-info/licenses','mutagen-*.dist-info/licenses','ima
     datas.append((str(folder), 'licenses/'+folder.parent.name))
 datas.append((str(next(Path(sys.base_prefix).glob('LICENSE*.txt'))), 'licenses/python'))
 analysis = Analysis(['main.py'], binaries=[(str(staging/'ffmpeg.exe'),'.')], datas=datas,
-                    hiddenimports=[], excludes=['tkinter','unittest','pydoc','PySide6.QtNetwork'])
+                    hiddenimports=[], excludes=['tkinter','unittest','pydoc'])
 pyz = PYZ(analysis.pure)
 def build(name, console):
     return EXE(pyz,analysis.scripts,[],exclude_binaries=True,name=name,

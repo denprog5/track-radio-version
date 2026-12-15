@@ -109,7 +109,7 @@ def core_mask(q):
 def plan(times, q, energy, similarity, target, locked, join, structure, beat):
     count = len(q)
     total = times[-1] - times[0]
-    if total <= min(220, target + 10):
+    if total <= min(240, target + 12):
         return [dict(segments=[[float(times[0]), float(times[-1])]], score=1., coverage=1.)]
     duration = np.diff(times)
     core = core_mask(q)
@@ -125,13 +125,15 @@ def plan(times, q, energy, similarity, target, locked, join, structure, beat):
                 continue
             if length <= 300:
                 candidates.append((a, b, b, b))
-            if not (locked and join) or length < target + 20 or length > 900:
+            if length > 900 or (length>300 and not (locked and join)):
+                break
+            if not (locked and join) or length < 185:
                 continue
             for i in range(a + 3, min(a + 21, b - 3)):
                 if times[i] - times[a] > 255:
                     break
-                j0 = np.searchsorted(times, times[i] + length - min(300, target+35))
-                j1 = np.searchsorted(times, times[i] + length - max(160, target-30), side='right')
+                j0 = np.searchsorted(times, times[i] + length - 300)
+                j1 = np.searchsorted(times, times[i] + length - 160, side='right')
                 for j in range(max(i+2, j0), min(b-2, j1)):
                     if similarity[i, j] > .96 and similarity[i-1, j-1] > .94:
                         candidates.append((a, i, j, b))
@@ -146,25 +148,30 @@ def plan(times, q, energy, similarity, target, locked, join, structure, beat):
     intro = (a == 0)*.035 + (a > 0)*np.maximum(q[a] - q[a-1], 0)*.08
     outro = (b == count)*.045 + (1 - q[b-1])*.035
     miss = np.abs(length - target)
-    penalty = .002*miss + .004*np.maximum(0, miss-10)
+    # Length is a tie-breaker within a musical phrase. Penalise excess
+    # beyond 4:40 steeply, independent of the requested target.
+    penalty = .00055*miss + .00045*np.maximum(0,miss-30) + .008*np.maximum(0,length-280)
     split = i != j
     level = np.log(energy + .01)
-    penalty += split * (.092 + .14 * np.abs(level[i-1] - level[j % count]))
+    penalty += split * (.14 + .14 * np.abs(level[i-1] - level[j % count]))
     value,entry,exit_cost = priorities(times,structure,beat)
     penalty += entry[a]+exit_cost[b]+split*(exit_cost[i]+entry[j])
     form = value[i]-value[a] + value[b]-value[j]
-    score = avg*.64 + coverage*.57 + kept*.09 + intro + outro + form - penalty
+    score = avg*.52 + coverage*.57 + kept*.09 + intro + outro + form - penalty
+    valid = np.flatnonzero((length>=160) & (length<=300))
+    ranked = valid[np.argsort(-score[valid])[:5]]
+    # Keep one near-target option when the music favours longer/shorter cuts.
+    if len(ranked)==5 and np.min(miss[ranked])>10:
+        close = valid[miss[valid]<=10]
+        if len(close):
+            ranked[-1] = close[np.argmax(score[close])]
     result = []
-    for k in np.argsort(-score):
-        if not 160 <= length[k] <= 300:
-            continue
+    for k in ranked:
         sections = [[times[a[k]], times[i[k]]]]
         if split[k]:
             sections.append([times[j[k]], times[b[k]]])
         result.append(dict(segments=np.round(sections, 4).tolist(),
                            score=round(float(score[k]), 4), coverage=round(float(coverage[k]), 3)))
-        if len(result) == 5:
-            break
     return result
 
 

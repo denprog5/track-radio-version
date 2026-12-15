@@ -18,11 +18,14 @@ def cli():
     parser.add_argument('--target', type=int, default=210)
     parser.add_argument('--choice', type=int, default=1)
     parser.add_argument('--segments', type=parse_segments, help='0:90,160:280')
+    parser.add_argument('--use-edits',action='store_true',help='Применить сохранённые в окне границы')
     parser.add_argument('--no-join', action='store_true')
     parser.add_argument('--force', action='store_true', help='Сохранить новую копию')
     parser.add_argument('--brief', action='store_true')
     parser.add_argument('--report', type=Path)
     a = parser.parse_args()
+    if a.use_edits and (a.segments is not None or a.choice!=1 or a.action not in ('process','analyze')):
+        parser.error('--use-edits доступен для process и analyze без --segments и --choice')
     if a.action == 'update':
         from radio.update import check, install
         release = check()
@@ -42,7 +45,8 @@ def cli():
         if a.output and a.path.is_dir() and a.output.resolve().is_relative_to(a.path.resolve()):
             parser.error('Для --output выберите каталог за пределами исходной папки')
         results = run(paths, jobs=a.jobs, root=a.path, output=a.output, target=a.target, choice=a.choice,
-                      segments=a.segments, join=not a.no_join, preview=a.action=='analyze',force=a.force)
+                      segments=a.segments, join=not a.no_join, preview=a.action=='analyze',force=a.force,
+                      use_edits=a.use_edits)
     if not paths:
         parser.error('Ничего не найдено')
     code = 0

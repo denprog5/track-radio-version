@@ -3,17 +3,18 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
-import winsound
 
-from PySide6.QtCore import Qt, QThread, Signal, QRectF
-from PySide6.QtGui import QColor, QPainter, QIcon, QPixmap
+from PySide6.QtCore import Qt, QThread, Signal, QRectF, QUrl, QSettings
+from PySide6.QtGui import QColor, QPainter, QIcon, QPixmap, QShortcut, QKeySequence
+from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QLabel, QPushButton, QHBoxLayout,
     QVBoxLayout, QFileDialog, QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
     QComboBox, QProgressBar, QMessageBox, QFrame, QCheckBox)
 
 from . import VERSION
-from .audio import ffmpeg
+from .audio import ffmpeg, fades, render
 from .batch import discover, run
+from .editing import Draft, points, moved, output_to_source
 from . import update
 
 MINT = '#7cefc3'
@@ -30,6 +31,7 @@ QCheckBox::indicator { width:14px; height:14px; background:#26292e; border:1px s
 QCheckBox::indicator:checked { background:#7cefc3; border:2px solid #29493e; }
 QPushButton, QComboBox { background: #26292e; border: 1px solid #34383e; padding: 9px 16px; border-radius: 9px; font-weight: 600; }
 QPushButton:hover, QComboBox:hover { background: #30343a; }
+QFrame#card QPushButton, QFrame#card QComboBox { padding: 7px 11px; }
 QPushButton#primary { background: #7cefc3; color: #10251c; border: none; padding: 11px 22px; }
 QPushButton#primary:hover { background: #9ef6d4; }
 QPushButton:disabled, QPushButton#primary:disabled, QComboBox:disabled { background: #202226; color: #626770; }
@@ -47,7 +49,8 @@ QToolTip, QMessageBox, QMessageBox QLabel { color:#f3f5f6; background:#222529; }
 ROLES = {'main':('Основа','#a4abb4'), 'intro':('Вступление','#97b4ca'),
          'outro':('Финал','#97b4ca'), 'drum_intro':('Отбивка','#f5bd84'),
          'drum_outro':('Отбивка','#f5bd84'), 'breakdown':('Яма','#ac9afd'),
-         'break':('Брейк','#79aaff'), 'buildup':('Разгон','#ff987e'), 'drop':('Дроп',MINT)}
+         'transition':('Переход','#d3acdb'), 'break':('Брейк','#79aaff'),
+         'buildup':('Разгон','#ff987e'), 'drop':('Дроп',MINT)}
 REASONS = dict(clipped_drop='Срезан дроп',no_drop_kept='Дроп вне монтажа',
                short_source='Короткий оригинал',too_short='Слишком коротко',long_edit='Длинная версия',
                weak_beat='Нестабильный ритм',check_join='Проверить стык',missed_highlights='Часть пиков вне монтажа',
@@ -58,6 +61,11 @@ REASONS = dict(clipped_drop='Срезан дроп',no_drop_kept='Дроп вн�
 def stamp(seconds):
     m,s = divmod(round(seconds),60)
     return f'{m}:{s:02d}'
+
+
+def precise(seconds):
+    minutes,tenths = divmod(round(seconds*10),600)
+    return f'{minutes}:{tenths//10:02d}.{tenths%10}'
 
 
 def label(text, name='muted'):
@@ -92,8 +100,13 @@ def logo():
 
 class Wave(QWidget):
     clicked = Signal(float)
+    editing = Signal(object)
+    edited = Signal(object)
     report = None
     cursor = None
+    drag = None
+    snap = True
+    editable = True
     def __init__(self):
         super().__init__()
         self.setMinimumHeight(128)
@@ -118,6 +131,14 @@ class Wave(QWidget):
             height = max(3, h*v/105)
             p.setBrush(QColor(MINT if any(a<=t<=b for a,b in ranges) else '#4c5158'))
             p.drawRoundedRect(QRectF(t*w,(h-height)/2,max(1,w/len(values)*.69),height),1,1)
+        for pair in ranges:
+            for side,t in enumerate(pair):
+                x = min(w-2,max(0,t*w))
+                p.fillRect(QRectF(x,0,2,h),QColor(MINT))
+                handle = min(w-11,max(0,x-9*side))
+                p.setBrush(QColor(MINT))
+                p.drawRoundedRect(QRectF(handle,0,11,22),3,3)
+                p.fillRect(QRectF(handle+5,6,1,10),QColor('#153931'))
         font = p.font()
         font.setPixelSize(11)
         p.setFont(font)
@@ -127,7 +148,7 @@ class Wave(QWidget):
             width = w*(row['end']-row['start'])/r['duration']
             p.fillRect(QRectF(x,h+5,max(1,width-2),4),QColor(tint))
             if width < p.fontMetrics().horizontalAdvance(name)+2:
-                name = {'drop':'Д','breakdown':'Я','buildup':'↗','drum_intro':'Бит',
+                name = {'drop':'Д','breakdown':'Я','transition':'П','buildup':'↗','drum_intro':'Бит',
                         'drum_outro':'Бит','break':'Б'}.get(row['kind'],'')
             if name and width >= p.fontMetrics().horizontalAdvance(name)+2:
                 p.setPen(QColor(tint))
@@ -141,23 +162,60 @@ class Wave(QWidget):
             t = self.report['duration']*x/self.width()
             return next((r for r in self.report.get('structure',[]) if r['start']<=t<r['end']),None)
 
+    def handle(self,x,y):
+        if not self.report or not self.editable or y>=self.height()-30:
+            return None
+        candidates = [(abs(x-self.width()*t/self.report['duration']),i,j)
+                      for i,pair in enumerate(self.report['segments']) for j,t in enumerate(pair)]
+        distance,i,j = min(candidates)
+        if distance <= (11 if y<=22 else 6):
+            return (i,j)
+
+    def move_handle(self,event):
+        t = event.position().x()*self.report['duration']/self.width()
+        markers = points(self.report) if self.snap and not event.modifiers() & Qt.AltModifier else ()
+        spans = moved(self.original,self.drag,t,self.report['duration'],markers)
+        self.report['segments'] = spans
+        self.editing.emit(spans)
+        self.update()
+
     def mouseMoveEvent(self,event):
+        if self.drag is not None:
+            self.move_handle(event)
+            return
+        edge = self.handle(event.position().x(),event.position().y())
+        self.setCursor(Qt.SizeHorCursor if edge else Qt.PointingHandCursor)
+        if edge:
+            self.setToolTip('Перетащите границу · Alt — без привязки')
+            return
         row = self.region_at(event.position().x())
         if row:
             role = ROLES[row['kind']][0]
             self.setToolTip(f"{role}  ·  {stamp(row['start'])} – {stamp(row['end'])}\n"
-                            "Нажмите на полосу, чтобы услышать переход")
+                            "Щелчок — поставить курсор · Пробел — слушать")
         else:
-            self.setToolTip('Нажмите, чтобы услышать 12 секунд оригинала')
+            self.setToolTip('Щелчок — поставить курсор · Пробел — слушать')
 
     def mousePressEvent(self, event):
-        if self.report:
-            self.cursor = event.position().x()/self.width()
-            row = self.region_at(event.position().x())
-            if row and event.position().y()>=self.height()-30:
-                self.cursor = max(0,row['start']-4)/self.report['duration']
+        if self.report and event.button()==Qt.LeftButton:
+            self.drag = self.handle(event.position().x(),event.position().y())
+            self.press_x = event.position().x()
+            if self.drag is not None:
+                self.original = self.report['segments']
+            else:
+                self.clicked.emit(self.press_x*self.report['duration']/self.width())
+
+    def mouseReleaseEvent(self,event):
+        if self.drag is not None and event.button()==Qt.LeftButton:
+            if abs(event.position().x()-self.press_x) >= 2:
+                self.move_handle(event)
+                self.edited.emit(self.report['segments'])
+            else:
+                self.report['segments'] = self.original
+                self.editing.emit(self.original)
+                self.clicked.emit(self.press_x*self.report['duration']/self.width())
+            self.drag = None
             self.update()
-            self.clicked.emit(self.cursor*self.report['duration'])
 
 
 class Task(QThread):
@@ -176,20 +234,32 @@ class Task(QThread):
 
 
 class Window(QMainWindow):
-    def __init__(self):
+    def __init__(self,settings=None):
         super().__init__()
         self.setWindowTitle('Track Radio Version')
         self.setWindowIcon(QIcon(logo()))
         self.setAcceptDrops(True)
-        self.resize(1060,730)
-        self.setMinimumSize(900,660)
+        self.resize(1100,770)
+        self.setMinimumSize(920,675)
         self.paths = []
         self.rows = {}
+        self.settings = settings or QSettings('TrackRadioVersion','Editor')
+        self.drafts = {}
         self.tasks = set()
         self.stop = threading.Event()
         self.busy = False
+        self.queued = False
+        self.closing = False
         self.temp = tempfile.TemporaryDirectory()
         self.sound_id = 0
+        self.player = QMediaPlayer(self)
+        self.audio = QAudioOutput(self)
+        self.player.setAudioOutput(self.audio)
+        self.playing_edit = None
+        self.pending_play = None
+        self.preview_path = None
+        self.rendering = False
+        self.cursor_seconds = 0.
         main = QWidget()
         main.setObjectName('main')
         self.setCentralWidget(main)
@@ -220,11 +290,14 @@ class Window(QMainWindow):
         self.join.setToolTip('Разрешить один стык между похожими фразами')
         controls.addWidget(self.join)
         controls.addSpacing(12)
-        controls.addWidget(label('Цель'))
+        controls.addWidget(label('Ориентир'))
         self.target = QComboBox()
         for value in (180,200,210,220,240,270):
             self.target.addItem(stamp(value)+'   ▾', value)
         self.target.setCurrentIndex(2)
+        self.target.setToolTip('Гибкая длительность · автоматически до 5:00')
+        self.target.currentIndexChanged.connect(self.reanalyze)
+        self.join.toggled.connect(self.reanalyze)
         controls.addWidget(self.target)
         self.go = button('Сделать радио', self.start_batch, True)
         controls.addWidget(self.go)
@@ -263,22 +336,48 @@ class Window(QMainWindow):
         self.card.setObjectName('card')
         layout = QVBoxLayout(self.card)
         layout.setContentsMargins(20,14,20,14)
+        editbar = QHBoxLayout()
         self.info = label('')
-        layout.addWidget(self.info)
+        editbar.addWidget(self.info,1)
+        self.snap = QCheckBox('Привязка')
+        self.snap.setChecked(self.settings.value('snap',True,type=bool))
+        self.snap.setToolTip('К границам секций и фраз · Alt временно отключает')
+        editbar.addWidget(self.snap)
+        self.mark_in = button('Начало',lambda:self.at_cursor(0))
+        self.mark_out = button('Конец',lambda:self.at_cursor(1))
+        self.mark_in.setToolTip('Поставить левую границу на курсор · I')
+        self.mark_out.setToolTip('Поставить правую границу на курсор · O')
+        self.undo = button('↶',self.revert)
+        self.undo.setToolTip('Отменить правку · Ctrl+Z')
+        self.reset = button('Авто',lambda:self.edit(None))
+        self.reset.setToolTip('Вернуть автоматический монтаж этого трека')
+        for w in (self.mark_in,self.mark_out,self.undo,self.reset):
+            editbar.addWidget(w)
+        layout.addLayout(editbar)
         self.wave = Wave()
-        self.wave.clicked.connect(lambda t:self.listen(False,t))
-        self.wave.setToolTip('Нажмите, чтобы услышать 12 секунд оригинала')
+        self.wave.snap = self.snap.isChecked()
+        self.snap.toggled.connect(self.set_snap)
+        self.wave.clicked.connect(self.seek)
+        self.wave.editing.connect(self.describe_edit)
+        self.wave.edited.connect(self.edit)
+        self.wave.setToolTip('Щелчок — поставить курсор · Пробел — слушать')
         layout.addWidget(self.wave)
         actions = QHBoxLayout()
         self.variant = QComboBox()
-        self.variant.currentIndexChanged.connect(self.draw_variant)
-        self.apply = button('Сохранить',self.save_variant)
-        self.play = button('▶  Радио',lambda:self.listen(True))
-        self.junction = button('▶  Стык',lambda:self.listen(True, max(0,self.current()['segments'][0][1]-self.current()['segments'][0][0]-6)))
-        for widget in (self.variant,self.apply):
+        self.variant.currentIndexChanged.connect(self.choose)
+        self.apply = button('Сделать трек',lambda:self.start_batch(True))
+        self.play = button('▶',self.toggle)
+        self.play.setToolTip('Воспроизведение / пауза · Пробел')
+        self.clock = label('0:00.0')
+        self.clock.setMinimumWidth(54)
+        self.preview = button('▶  Радио',lambda:self.listen_edit())
+        self.preview.setToolTip('Прослушать выбранный монтаж с затуханиями')
+        self.junction = button('▶  Стык',lambda:self.listen_edit(True))
+        self.folder = button('Папка',self.open_result)
+        for widget in (self.play,self.clock,self.preview,self.junction):
             actions.addWidget(widget)
         actions.addStretch()
-        for widget in (self.play,self.junction,button('■',self.stop_sound),button('Открыть папку',self.open_result)):
+        for widget in (self.variant,self.apply,self.folder):
             actions.addWidget(widget)
         layout.addLayout(actions)
         self.card.hide()
@@ -290,6 +389,19 @@ class Window(QMainWindow):
         foot.addWidget(label('MP3   /   320 кбит/с   /   Radio'))
         body.addLayout(foot)
         self.go.setEnabled(False)
+        self.player.positionChanged.connect(self.advance)
+        self.player.mediaStatusChanged.connect(self.media_ready)
+        self.player.playbackStateChanged.connect(self.play_state)
+        self.player.errorOccurred.connect(self.media_error)
+        self.shortcuts = []
+        for key,fn in [('Space',self.toggle),('Ctrl+Z',self.revert),
+                       ('I',lambda:self.at_cursor(0)),('O',lambda:self.at_cursor(1)),
+                       ('Left',lambda:self.seek(self.cursor_seconds-.1)),
+                       ('Right',lambda:self.seek(self.cursor_seconds+.1))]:
+            shortcut = QShortcut(QKeySequence(key),self)
+            shortcut.setAutoRepeat(key in ('Left','Right'))
+            shortcut.activated.connect(fn)
+            self.shortcuts.append(shortcut)
         if getattr(sys,'frozen',False):
             self.check_update(True)
 
@@ -347,13 +459,16 @@ class Window(QMainWindow):
             self.load(files)
 
     def load(self, roots):
-        self.lock(True)
+        self.stop_sound()
+        self.lock('search')
         self.status.setText('Поиск музыки…')
-        self.task(lambda:[sorted(set(p for r in roots for p in discover(r)))], self.populate,lambda:self.lock(False))
+        self.task(lambda:[sorted(set(p for r in roots for p in discover(r)))],
+                  self.populate,self.reanalyze)
 
     def populate(self, paths):
         self.stop_sound()
         self.rows.clear()
+        self.drafts.clear()
         self.paths = paths
         self.index = {p:i for i,p in enumerate(paths)}
         self.table.setRowCount(0)
@@ -370,121 +485,306 @@ class Window(QMainWindow):
         self.progress.setValue(0)
         self.status.setText('Готово к обработке' if paths else 'Нет аудиофайлов')
 
-    def lock(self, busy):
-        self.busy = busy
-        for widget in (self.open_file,self.open_dir,self.join,self.target,self.apply):
-            widget.setEnabled(not busy)
-        self.go.setEnabled(bool(self.paths) and not busy)
-        self.go.setText('Сделать радио')
+    def lock(self, mode):
+        self.busy = mode
+        for widget in (self.open_file,self.open_dir,self.join,self.target):
+            widget.setEnabled(not mode)
+        self.go.setEnabled(bool(self.paths) and mode!='search')
+        self.go.setText('Остановить' if mode=='export' else 'Сделать радио')
+        self.wave.editable = mode not in ('export','search')
+        self.variant.setEnabled(self.wave.editable)
+        self.apply.setEnabled(not mode and 'segments' in self.current())
+        for widget in (self.mark_in,self.mark_out,self.reset,self.undo):
+            widget.setEnabled(self.wave.editable)
 
-    def start_batch(self, choice=1, single=False):
+    def reanalyze(self):
+        if self.closing or not self.paths:
+            self.lock(False)
+            return
+        self.stop_sound()
+        self.rows.clear()
+        self.wave.drag = None
+        self.card.hide()
+        self.queued = False
+        for i in range(len(self.paths)):
+            self.table.item(i,4).setText('Анализ…')
+        self.lock('analyze')
+        self.start_work(self.paths,True)
+
+    def start_batch(self, single=False):
+        if self.busy=='analyze':
+            self.queued = not self.queued
+            self.go.setText('Отменить экспорт' if self.queued else 'Сделать радио')
+            return
         if self.busy:
             self.stop.set()
             self.go.setEnabled(False)
             self.status.setText('Завершаю текущие треки…')
             return
-        self.lock(True)
+        indices = [self.table.currentRow()] if single else range(len(self.paths))
+        paths = [self.paths[i] for i in indices if i in self.rows and 'segments' in self.rows[i]]
+        if not paths:
+            self.status.setText('Нет треков для экспорта')
+            return
+        self.stop_sound()
+        self.lock('export')
+        self.start_work(paths,False)
+
+    def start_work(self, paths, preview):
         self.stop.clear()
-        paths = [self.paths[self.table.currentRow()]] if single else self.paths
         target,join = self.target.currentData(),self.join.isChecked()
         self.progress.setRange(0,len(paths))
         self.progress.setValue(0)
-        self.go.setEnabled(True)
-        self.go.setText('Остановить')
-        self.status.setText('Обработка…')
+        self.status.setText('Анализ…' if preview else 'Экспорт…')
+        overrides = {}
+        if not preview:
+            for path in paths:
+                i = self.index[path]
+                overrides[path] = dict(segments=self.drafts[i].manual,prepared=self.rows[i])
         def done():
             self.lock(False)
-            counts = [sum(r['status']==s for r in self.rows.values()) for s in ('ok','review','error')]
-            self.status.setText(f'Готово {counts[0]}    ·    Прослушать {counts[1]}    ·    Ошибки {counts[2]}')
-            self.detail()
-        self.task(lambda:run(paths,stop=self.stop,choice=choice or 1,target=target,join=join),self.received,done)
+            errors = sum(r['status']=='error' for r in self.rows.values())
+            saved = sum('output' in r for r in self.rows.values())
+            review = sum(r['status']=='review' for r in self.rows.values())
+            title = f'Проанализировано {len(self.rows)-errors}' if preview else f'Сохранено {saved}'
+            self.status.setText(f'{title}    ·    Прослушать {review}    ·    Ошибки {errors}')
+            if self.wave.drag is None:
+                self.draw_variant()
+            if preview and self.queued and not self.stop.is_set() and not self.closing:
+                self.queued = False
+                self.start_batch()
+        self.task(lambda:run(paths,stop=self.stop,preview=preview,target=target,
+                             join=join,per_file=overrides),self.received,done)
 
     def received(self,r):
         i = self.index[Path(r['source'])]
         self.rows[i] = r
-        status,color = dict(ok=('Готово',MINT),review=('Прослушать',GOLD),error=('Ошибка','#fe8585'))[r['status']]
-        for j,text in enumerate((str(r.get('bpm','—')),stamp(r.get('duration',0)),stamp(r.get('length',0)),status),1):
-            self.table.item(i,j).setText(text)
-        self.table.item(i,4).setForeground(QColor(color))
-        self.table.item(i,4).setToolTip(r.get('error',r.get('output','')))
+        if 'segments' in r:
+            if i not in self.drafts or self.drafts[i].source!=r['key'][1:4]:
+                self.drafts[i] = Draft(r,self.settings)
+            self.table.item(i,1).setText(str(r['bpm']))
+            self.table.item(i,2).setText(stamp(r['duration']))
+        self.refresh_row(i)
         self.progress.setValue(self.progress.value()+1)
         if self.table.currentRow()<0:
             self.table.selectRow(i)
-        if self.table.currentRow()==i:
+        elif self.table.currentRow()==i:
             self.detail()
+
+    def refresh_row(self,i):
+        r = self.rows[i]
+        if 'segments' not in r:
+            status,color = 'Ошибка','#fe8585'
+            self.table.item(i,3).setText('—')
+        else:
+            spans = self.drafts[i].spans(r)
+            saved = 'output' in r and spans==r['segments']
+            self.table.item(i,3).setText(stamp(sum(b-a for a,b in spans)))
+            if saved:
+                status,color = ('Прослушать',GOLD) if r['warnings'] else ('Готово',MINT)
+            elif self.drafts[i].manual:
+                status,color = 'Вручную','#b9acff'
+            elif r['warnings']:
+                status,color = 'Проверить',GOLD
+            else:
+                status,color = 'Размечено',DIM
+        self.table.item(i,4).setText(status)
+        self.table.item(i,4).setForeground(QColor(color))
+        alerts = ' · '.join(REASONS.get(x,x) for x in r.get('warnings',[]))
+        self.table.item(i,4).setToolTip(r.get('error') or alerts or r.get('output',r['source']))
 
     def current(self):
         return self.rows.get(self.table.currentRow(),{})
 
+    def draft(self):
+        return self.drafts[self.table.currentRow()]
+
     def detail(self):
+        self.stop_sound()
+        self.wave.drag = None
+        self.wave.cursor = None
+        self.cursor_seconds = 0.
+        self.clock.setText('0:00.0')
         r = self.current()
-        if self.card.isVisible():
-            self.stop_sound()
-        self.card.setVisible('output' in r)
+        self.card.setVisible('segments' in r)
         if 'error' in r:
             self.status.setText(r['error'][:100])
-        if 'output' not in r:
-            return
-        self.variant.blockSignals(True)
-        self.variant.clear()
-        for i,c in enumerate(r['alternatives'],1):
-            length = sum(b-a for a,b in c['segments'])
-            self.variant.addItem(f'Вариант {i}  ·  {stamp(length)}   ▾')
-        self.variant.setCurrentIndex(r['key'][-1]['choice']-1)
-        self.variant.blockSignals(False)
         self.draw_variant()
 
     def draw_variant(self):
         r = self.current()
-        i = self.variant.currentIndex()
-        if i<0 or not r:
+        if 'segments' not in r:
             return
-        seg = r['alternatives'][i]['segments']
-        self.wave.report = dict(r,segments=seg)
-        self.wave.cursor = None
+        draft = self.draft()
+        spans = draft.spans(r)
+        self.wave.report = dict(r,segments=spans)
         self.wave.update()
-        saved = seg == r['segments']
-        self.apply.setEnabled(not self.busy and not saved)
-        self.play.setEnabled(saved)
-        self.junction.setVisible(saved and len(seg)>1)
-        text = '   +   '.join(f'{stamp(a)} – {stamp(b)}' for a,b in seg)
-        notes = '  ·  '.join(REASONS.get(x,x) for x in r['warnings']) if saved else 'Предпросмотр границ'
-        self.info.setText(text+'     '+notes)
+        self.variant.blockSignals(True)
+        self.variant.clear()
+        index = -1
+        for i,c in enumerate(r['alternatives']):
+            length = sum(b-a for a,b in c['segments'])
+            self.variant.addItem(f'Вариант {i+1}  ·  {stamp(length)}   ▾')
+            if c['segments']==spans:
+                index = i
+        if index==-1:
+            self.variant.addItem('Вручную   ▾')
+            index = self.variant.count()-1
+        self.variant.setCurrentIndex(index)
+        self.variant.blockSignals(False)
+        self.reset.setEnabled(self.wave.editable and draft.manual is not None)
+        self.undo.setEnabled(self.wave.editable and bool(draft.undo))
+        self.apply.setEnabled(not self.busy and not ('output' in r and spans==r['segments']))
+        self.folder.setVisible('output' in r)
+        self.junction.setVisible(len(spans)>1)
+        self.describe_edit(spans)
+        self.info.setToolTip(' · '.join(REASONS.get(x,x) for x in r['warnings']) if spans==r['segments'] else '')
 
-    def save_variant(self):
-        opts = self.current()['key'][-1]
-        self.target.setCurrentIndex(self.target.findData(opts['target']))
-        self.join.setChecked(opts['join'])
-        self.start_batch(self.variant.currentIndex()+1,True)
+    def describe_edit(self,spans):
+        length = sum(b-a for a,b in spans)
+        text = '  +  '.join(f'{precise(a)} – {precise(b)}' for a,b in spans)
+        self.info.setText(f'{text}    ·    {precise(length)}')
+        self.info.setStyleSheet('color: '+(GOLD if length>280 or length<160 else MINT))
+
+    def set_snap(self,checked):
+        self.wave.snap = checked
+        self.settings.setValue('snap',checked)
+
+    def choose(self,i):
+        choices = self.current().get('alternatives',[])
+        if 0 <= i < len(choices):
+            self.edit(choices[i]['segments'] if i else None)
+
+    def edit(self,spans):
+        if not self.wave.editable or 'segments' not in self.current():
+            return
+        self.stop_sound()
+        self.draft().set(spans)
+        self.refresh_row(self.table.currentRow())
+        self.draw_variant()
+
+    def revert(self):
+        if self.wave.editable and 'segments' in self.current():
+            self.stop_sound()
+            self.draft().revert()
+            self.refresh_row(self.table.currentRow())
+            self.draw_variant()
+
+    def at_cursor(self,side):
+        if not self.wave.editable or 'segments' not in self.current():
+            return
+        r = self.current()
+        spans = self.draft().spans(r)
+        i = min(range(len(spans)),key=lambda j:abs(spans[j][side]-self.cursor_seconds))
+        self.edit(moved(spans,(i,side),self.cursor_seconds,r['duration'],points(r) if self.wave.snap else ()))
 
     def open_result(self):
         os.startfile(str(Path(self.current()['output']).parent))
 
     def stop_sound(self):
         self.sound_id += 1
-        winsound.PlaySound(None,0)
-        for path in Path(self.temp.name).glob('*.wav'):
+        self.pending_play = None
+        self.rendering = False
+        self.playing_edit = None
+        self.player.stop()
+        self.player.setSource(QUrl())
+        if self.preview_path:
             try:
-                path.unlink()
-            except OSError:
+                self.preview_path.unlink(missing_ok=True)
+            except PermissionError:
                 pass
+            self.preview_path = None
+        self.play_state()
 
-    def listen(self, output, start=None):
+    def play_state(self,*_):
+        active = self.rendering or self.pending_play is not None or self.player.isPlaying()
+        self.play.setText('Ⅱ' if active else '▶')
+
+    def place(self,t):
+        self.cursor_seconds = max(0.,min(t,self.current()['duration']))
+        self.clock.setText(precise(self.cursor_seconds))
+        self.wave.cursor = self.cursor_seconds/self.current()['duration']
+        self.wave.update()
+
+    def seek(self,t):
+        if 'segments' not in self.current():
+            return
+        self.stop_sound()
+        self.place(t)
+
+    def advance(self,ms):
+        if not self.player.isPlaying() or 'segments' not in self.current():
+            return
+        seconds = ms/1000
+        self.place(output_to_source(self.playing_edit,seconds) if self.playing_edit else seconds)
+
+    def media_ready(self,status):
+        if status==QMediaPlayer.MediaStatus.LoadedMedia and self.pending_play is not None:
+            ms = self.pending_play
+            self.pending_play = None
+            self.player.setPosition(ms)
+            self.player.play()
+        elif status==QMediaPlayer.MediaStatus.EndOfMedia:
+            self.playing_edit = None
+            if 'segments' in self.current():
+                self.place(0)
+        self.play_state()
+
+    def media_error(self,code,description):
+        self.pending_play = None
+        self.play_state()
+        self.status.setText('Воспроизведение · '+description[:90])
+
+    def play_file(self,path,start,segments=None):
+        self.playing_edit = segments
+        self.pending_play = round(start*1000)
+        self.player.setSource(QUrl.fromLocalFile(str(path)))
+        self.play_state()
+
+    def toggle(self):
+        if 'segments' not in self.current():
+            return
+        if self.pending_play is not None or self.rendering:
+            self.stop_sound()
+        elif self.player.isPlaying():
+            self.player.pause()
+        elif self.player.playbackState()==QMediaPlayer.PlaybackState.PausedState:
+            self.player.play()
+        else:
+            self.stop_sound()
+            self.play_file(self.current()['source'],self.cursor_seconds)
+
+    def listen_edit(self,junction=False):
         self.stop_sound()
         token = self.sound_id
-        path = self.current()['output' if output else 'source']
-        dest = Path(self.temp.name)/f'{token}.wav'
+        r = self.current()
+        spans = self.draft().spans(r)
+        start = max(0,spans[0][1]-spans[0][0]-6) if junction else 0
+        if 'output' in r and spans==r['segments']:
+            self.play_file(r['output'],start,spans)
+            return
+        self.rendering = True
+        self.play_state()
+        dest = Path(self.temp.name)/f'{token}.mp3'
         def decode():
-            duration = 300 if start is None else 12
-            ffmpeg('-v','error','-ss',start or 0,'-i',path,'-map','0:a:0','-t',duration,
-                   '-ar',44100,'-ac',2,'-c:a','pcm_s16le',dest)
+            envelope = fades(spans,r['active_end'],r['decay_end'])
+            render(r['source'],dest,spans,envelope,r['source_gain_db'])
             yield dest
-        def play(file):
+        def ready(path):
             if token==self.sound_id:
-                winsound.PlaySound(str(file),winsound.SND_FILENAME|winsound.SND_ASYNC)
-        self.task(decode,play)
+                self.rendering = False
+                self.preview_path = path
+                self.play_file(path,start,spans)
+            else:
+                path.unlink(missing_ok=True)
+        def done():
+            if token==self.sound_id:
+                self.rendering = False
+                self.play_state()
+        self.task(decode,ready,done)
 
     def closeEvent(self,e):
+        self.closing = True
         self.stop_sound()
         if self.tasks:
             self.stop.set()
