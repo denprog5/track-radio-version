@@ -1,0 +1,222 @@
+import hashlib
+import json
+import math
+import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from time import perf_counter
+
+from . import VERSION
+from .analysis import analyze
+from .audio import FORMATS, filename, inspect, metadata, read_source, render, tag
+
+WORKERS = min(4, max(1, (os.cpu_count() or 2)//2))
+
+
+def discover(root):
+    root = Path(root).resolve(strict=True)
+    if root.is_file():
+        if root.suffix.lower() not in FORMATS:
+            raise ValueError(f'Неизвестный формат {root.suffix}')
+        return [root]
+    paths = []
+    def fail(error):
+        raise error
+    for folder, dirs, names in os.walk(root, onerror=fail):
+        dirs[:] = [d for d in dirs if d.lower() != 'radio' and not d.startswith('.')
+                   and not os.path.isjunction(Path(folder)/d)]
+        paths.extend(Path(folder)/n for n in names if Path(n).suffix.lower() in FORMATS
+                     and not n.startswith('.') and not (Path(folder)/n).is_symlink())
+    return sorted(paths)
+
+
+def parse_segments(value):
+    return [[float(x) for x in span.split(':')] for span in value.split(',')]
+
+
+def validate(segments, duration):
+    last = -1.
+    length = 0.
+    if not 1 <= len(segments) <= 8:
+        raise ValueError('Нужно от 1 до 8 интервалов')
+    for a,b in segments:
+        if not (math.isfinite(a+b) and 0 <= a < b <= duration+.001 and a >= last+.05 and b-a >= .5):
+            raise ValueError('Проверьте границы и порядок интервалов')
+        length += b-a
+        last = b
+    if length > 300.0001:
+        raise ValueError('Результат длиннее 5 минут')
+    return length
+
+
+def warnings(report):
+    result = []
+    qc = report.get('qc', {})
+    length = report['length']
+    if length < 159.99:
+        result.append('short_source' if report['duration'] < 160 else 'too_short')
+    if length > 250:
+        result.append('long_edit')
+    if report['duration']-length > 5 and report['beat_confidence'] < .38:
+        result.append('weak_beat')
+    if len(report['segments']) > 1:
+        result.append('check_join')
+    if report['coverage'] < .65:
+        result.append('missed_highlights')
+    if report['audit']['strongest_omitted']:
+        result.append('strongest_omitted')
+    if report['audit']['weak_edges']:
+        result.append('weak_edges')
+    if not report['tags'].get('artist'):
+        result.append('missing_artist')
+    if qc.get('silence_at'):
+        result.append('silence')
+    if (qc.get('peak_dbtp') or 0) > 0:
+        result.append('peak_over_0')
+    if qc.get('lufs', -14) < -20:
+        result.append('low_level')
+    return result
+
+
+def audit(sections, segments):
+    included, omitted = [], []
+    for section in sections:
+        middle = (section['start']+section['end'])/2
+        group = included if any(a <= middle <= b for a,b in segments) else omitted
+        group.append(section)
+    ranked = lambda rows: sorted(rows,key=lambda x:x['interest'],reverse=True)
+    best = ranked(included)
+    outside = ranked(omitted)
+    weak = []
+    if len(included) >= 5:
+        for label, edge in [('start', included[:2]),('end', included[-2:])]:
+            if max(s['interest'] for s in edge) < .32*best[0]['interest']:
+                weak.append(label)
+    joins = []
+    for a,b in segments[:-1]:
+        joins.append(round((joins[-1] if joins else 0)+b-a,3))
+    return dict(highlights=best[:3], omitted=outside[:3], weak_edges=weak,
+                strongest_omitted=bool(outside and (not best or
+                outside[0]['interest'] > best[0]['interest']+.05)), joins_at=joins)
+
+
+def sidecar(dest):
+    return dest.with_suffix('.radio.json')
+
+
+def save_report(report):
+    output = sidecar(Path(report['output']))
+    with NamedTemporaryFile('w', encoding='utf-8', dir=output.parent, delete=False) as f:
+        tmp = Path(f.name)
+        json.dump(report, f, ensure_ascii=False, indent=2, allow_nan=False)
+    try:
+        tmp.replace(output)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def process(path, output=None, target=210, choice=1, segments=None, join=True,
+            preview=False, force=False):
+    started = perf_counter()
+    path = Path(path).resolve(strict=True)
+    if not 160 <= target <= 300 or not 1 <= choice <= 5:
+        raise ValueError('Цель 160–300 секунд, вариант 1–5')
+    folder = Path(output).resolve() if output else path.parent/'Radio'
+    tags, picture = metadata(path)
+    base = filename(tags)
+    options = dict(target=target, choice=choice, manual=segments, join=join)
+    stat = path.stat()
+    key = [VERSION, str(path), stat.st_size, stat.st_mtime_ns, options]
+    token = hashlib.sha256(json.dumps(key).encode()).hexdigest()[:10]
+    def destinations():
+        yield folder/(base+'.mp3')
+        yield folder/f'{base} [{token}].mp3'
+        for n in range(2, 10000):
+            yield folder/f'{base} [{token}-{n}].mp3'
+    if not preview and not force:
+        for dest in destinations():
+            if not dest.exists() and not sidecar(dest).exists():
+                break
+            if dest.is_file() and sidecar(dest).is_file():
+                try:
+                    old = json.loads(sidecar(dest).read_text('utf-8'))
+                    if (old['key'] == key and old['output'] == str(dest) and
+                        hashlib.sha256(dest.read_bytes()).hexdigest() == old['qc']['sha256']):
+                        return dict(old, cached=True, elapsed=round(perf_counter()-started,3))
+                except (ValueError, KeyError, TypeError):
+                    pass
+    samples, gain = read_source(path)
+    report = analyze(samples, target, join)
+    del samples
+    if segments is None:
+        if choice > len(report['alternatives']):
+            raise ValueError('Нет такого варианта')
+        candidate = report['alternatives'][choice-1]
+        segments, coverage = candidate['segments'], candidate['coverage']
+    else:
+        peaks = sorted(report['sections'], key=lambda x:x['interest'], reverse=True)
+        peaks = peaks[:max(1, math.ceil(len(peaks)/4))]
+        coverage = round(sum(any(a <= (s['start']+s['end'])/2 <= b for a,b in segments)
+                             for s in peaks)/len(peaks),3)
+    length = validate(segments, report['duration'])
+    report.update(key=key, source=str(path), tags=tags, segments=segments, coverage=coverage,
+                  length=round(length,3), cached=False, version=VERSION,
+                  audit=audit(report['sections'],segments))
+    if not preview:
+        folder.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=folder, prefix='.radio-', suffix='.mp3', delete=False) as f:
+            tmp = Path(f.name)
+        try:
+            for attempt in range(2):
+                render(path, tmp, segments, report['active_end'], gain)
+                tag(tmp, tags, picture)
+                report['qc'] = inspect(tmp, length)
+                report['gain_db'] = gain
+                peak = report['qc']['peak_dbtp']
+                if peak is None or peak <= -.5:
+                    break
+                gain = round(gain - peak - 1.2, 2)
+            if path.stat().st_mtime_ns != stat.st_mtime_ns:
+                raise ValueError('Источник изменился во время обработки')
+            for dest in destinations():
+                if sidecar(dest).exists() or dest.exists():
+                    continue
+                try:
+                    if os.name == 'nt':
+                        tmp.rename(dest)
+                    else:
+                        os.link(tmp, dest)
+                    break
+                except FileExistsError:
+                    continue
+            else:
+                raise ValueError('Не удалось подобрать свободное имя')
+            report['output'] = str(dest)
+        finally:
+            tmp.unlink(missing_ok=True)
+    report['warnings'] = warnings(report)
+    report['status'] = 'review' if report['warnings'] else 'ok'
+    report['elapsed'] = round(perf_counter()-started, 3)
+    if not preview:
+        save_report(report)
+    return report
+
+
+def run(paths, jobs=WORKERS, stop=None, root=None, **options):
+    def one(path):
+        if stop and stop.is_set():
+            return None
+        try:
+            opts = options.copy()
+            if opts.get('output') and root and Path(root).is_dir():
+                opts['output'] = Path(opts['output']) / path.parent.relative_to(Path(root).resolve())
+            return process(path, **opts)
+        except Exception as exc:
+            return dict(source=str(path), status='error', error=str(exc))
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        futures = [pool.submit(one, p) for p in paths]
+        for future in as_completed(futures):
+            result = future.result()
+            if result is not None:
+                yield result

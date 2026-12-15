@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+build/
+dist/
+*.spec
+*.log
+*.zip
+*.mp3
+*.flac
+*.wav
+*.aac
+*.m4a
+*.radio.json
+.scratch/
+!TrackRadioVersion.spec

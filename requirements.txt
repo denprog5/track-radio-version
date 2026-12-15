@@ -1,0 +1,5 @@
+numpy==2.5.5
+mutagen==1.48.1
+PySide6-Essentials==6.12.1
+imageio-ffmpeg==0.8.2
+pyinstaller==6.22.3

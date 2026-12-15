@@ -1,0 +1,32 @@
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+
+@unittest.skipUnless(sys.platform == 'win32','Windows desktop')
+class WindowTest(unittest.TestCase):
+    def test_batch_from_window(self):
+        from radio.gui import Window, QApplication, ffmpeg
+        app = QApplication.instance() or QApplication([])
+        window = Window()
+        def wait():
+            deadline = time.monotonic()+15
+            while window.tasks and time.monotonic()<deadline:
+                app.processEvents()
+                time.sleep(.01)
+            self.assertFalse(window.tasks)
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder)/'Group - Track.wav'
+            ffmpeg('-v','error','-f','lavfi','-i','sine=frequency=320:duration=5',source)
+            window.load([folder])
+            wait()
+            self.assertEqual(len(window.paths),1)
+            window.go.click()
+            wait()
+            self.assertEqual(window.current()['qc']['bitrate'],320000)
+            self.assertFalse(window.card.isHidden())
+            self.assertFalse(window.apply.isEnabled())
+            self.assertTrue(window.play.isEnabled())
+            window.close()

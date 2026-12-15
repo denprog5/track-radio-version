@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Track Radio Version — радио-версии для Windows</title>
+<meta name="description" content="Автоматический монтаж радио-версий треков. Работает локально, по одному файлу или целой папке. Окно и CLI для агентов.">
+<link rel="icon" href="mark.svg">
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;--soft:#a5afb0;--mint:#83f5c5;--line:#2b3030}
+body{margin:0;background:#101213;color:#f5f7f7;font:16px/1.6 "Segoe UI",Arial,sans-serif}
+main,header,footer{max-width:1160px;margin:auto;padding:0 40px}
+header,footer,nav,.row,.scale{display:flex;align-items:center;justify-content:space-between;gap:24px}
+header{height:96px}nav{gap:12px;font-weight:650;font-size:19px;letter-spacing:-.6px}
+a{color:inherit;text-decoration:none}a:hover{color:var(--mint)}
+.hero{display:grid;grid-template-columns:1fr .95fr;align-items:center;gap:5%;padding:100px 0 124px}
+h1{font-size:clamp(54px,6.45vw,86px);letter-spacing:-.06em;line-height:1.04;margin:18px 0 24px;font-weight:650}
+h1 span,b,.green{color:var(--mint)}
+p{color:var(--soft);max-width:450px;margin:10px 0 28px;font-size:18px}
+small,.scale,code{font:13px/1.6 Consolas,monospace;color:var(--soft)}
+small{letter-spacing:.08em}
+.download{display:inline-flex;align-items:center;gap:22px;border-radius:12px;font-weight:650;color:#0b2419;background:var(--mint);padding:16px 22px}
+.download:hover{background:#aefad9;color:black}
+.deck{background:#1b1e20;border:1px solid #34393a;border-radius:24px;padding:30px;box-shadow:0 30px 95px #0005}
+.row{font-size:14px}.row strong{font:600 24px Consolas,monospace;letter-spacing:-1px}
+#wave{width:100%;margin:24px 0 6px;display:block}
+.scale{font-size:12px}
+hr{border:none;border-top:1px solid var(--line);margin:25px 0}
+input{display:block;width:100%;margin:20px 0 4px;accent-color:var(--mint);cursor:pointer}
+.features{border-top:1px solid var(--line);display:grid;grid-template-columns:repeat(3,1fr);gap:5%;padding:42px 0 60px}
+h2{font-size:21px;letter-spacing:-.5px;margin:10px 0}
+.features p,footer{font-size:15px}
+footer{padding-top:24px;padding-bottom:38px;border-top:1px solid var(--line);color:var(--soft)}
+@media(max-width:850px){.hero,.features{grid-template-columns:1fr;gap:30px;padding:48px 0}
+main,header,footer{padding-left:22px;padding-right:22px}
+header{height:76px}nav{font-size:16px}nav img{width:32px}.deck{padding:20px}footer{flex-wrap:wrap}
+.features p{margin-bottom:0}h1{font-size:clamp(44px,11vw,72px)}}
+</style>
+</head>
+<body>
+<header><nav><img src="mark.svg" width="38" alt="">Track Radio Version</nav><a href="https://github.com/denprog5/track-radio-version">GitHub ↗</a></header>
+<main>
+<section class="hero">
+<div>
+<small>WINDOWS x64 &nbsp; / &nbsp; MP3 320</small>
+<h1>Из клуба<br><span>в эфир.</span></h1>
+<p>Превратите длинные миксы в радио-версии. Выберите папку, задайте длину и проверьте монтаж на слух.</p>
+<a class="download" href="https://github.com/denprog5/track-radio-version/releases/latest/download/TrackRadioVersion-Windows-x64.zip">Скачать для Windows <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 1v12m-5-5 5 5 5-5M2 14v4h16v-4"/></svg></a>
+</div>
+<div class="deck">
+<div class="row"><small>ПРИМЕР МОНТАЖА</small><span>128 BPM</span></div>
+<svg id="wave" viewBox="0 0 450 168" role="img" aria-label="Пример выбранной части трека"></svg>
+<div class="scale"><span>0:00</span><span>1:30</span><span>3:00</span><span>4:30</span><span>6:00</span></div>
+<hr>
+<div class="row"><label for="duration">Длина радио-версии</label><strong class="green" id="time">3:30</strong></div>
+<input type="range" min="160" max="300" step="5" value="210" id="duration">
+</div>
+</section>
+<section class="features">
+<div><small class="green">01 / АНАЛИЗ</small><h2>По музыкальным фразам</h2><p>Программа оценивает ритм и насыщенность аранжировки, ищет основные части и сокращает вступление и финал.</p></div>
+<div><small class="green">02 / ПРОВЕРКА</small><h2>Выбор за вами</h2><p>Слушайте переходы, сравнивайте варианты и проверяйте пики. Исходники остаются на месте.</p></div>
+<div><small class="green">03 / ЭКСПОРТ</small><h2>Папка за один запуск</h2><p>Окно для ручной работы и CLI для Codex и Claude. MP3 с тегами и отчёты JSON сохраняются локально.</p></div>
+</section>
+</main>
+<footer><span>Track Radio Version · GPLv3</span><a href="https://github.com/denprog5/track-radio-version#readme">Инструкция ↗</a></footer>
+<script>
+const input=document.querySelector('#duration'), wave=document.querySelector('#wave')
+function draw(){
+ const seconds=Number(input.value), left=(360-seconds)*.56, right=left+seconds
+ document.querySelector('#time').textContent=Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0')
+ let svg='<rect x="'+left*1.25+'" width="'+seconds*1.25+'" height="168" rx="6" fill="#243d34"/>'
+ for(let i=0;i<150;i++){
+   const h=(i<25||i>130?49:i>64&&i<79?29:115)*(.52+.3*Math.abs(Math.sin(i*1.79))+.42*Math.cos(i*.41)**2)
+   svg+='<rect x="'+i*3+'" y="'+(84-h/2)+'" width="2" height="'+h+'" rx="1" fill="'+(i*2.4>=left&&i*2.4<=right?'#83f5c5':'#595e65')+'"/>'
+ }
+ wave.innerHTML=svg
+}
+input.addEventListener('input',draw)
+draw()
+</script>
+</body>
+</html>

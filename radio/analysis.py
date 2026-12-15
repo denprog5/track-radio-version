@@ -1,0 +1,178 @@
+"""Score sections on an approximate musical grid. All times are source seconds."""
+import math
+import numpy as np
+
+RATE = 8000
+FPS = 100
+HOP = RATE // FPS
+
+
+def scale(x):
+    low, high = np.percentile(x, [10, 90])
+    return np.clip((x - low) / max(float(high - low), .001), 0, 1)
+
+
+def spectrum(samples):
+    frames = np.lib.stride_tricks.sliding_window_view(samples, 512)[::HOP]
+    win = np.hanning(512).astype('f')
+    edges = [1, 4, 7, 11, 16, 23, 33, 47, 67, 96, 136, 192]
+    bands = np.empty((len(frames), len(edges)), dtype='f')
+    for pos in range(0, len(frames), 2048):
+        batch = frames[pos:pos + 2048] * win
+        power = np.abs(np.fft.rfft(batch)) ** 2
+        bands[pos:pos + len(batch)] = np.sqrt(np.add.reduceat(power, edges, axis=1))
+    return bands
+
+
+def rhythm(bands):
+    # Sub-frame refinement over many beats limits drift across a six-minute mix.
+    change = np.maximum(np.diff(np.log1p(bands), axis=0, prepend=bands[:1]), 0)
+    flux = change.sum(1) + change[:, :2].sum(1) * 2
+    x = flux - flux.mean()
+    n = 1 << (len(x) * 2 - 1).bit_length()
+    corr = np.fft.irfft(np.abs(np.fft.rfft(x, n)) ** 2)[:700]
+    corr /= max(float(corr[0]), 1e-8)
+    lags = np.arange(33, 81)
+    score = sum(corr[lags * m] / m for m in (1, 2, 3))
+    lag = int(lags[np.argmax(score)])
+    period = float(lag)
+    for mult in (4, 8, 24, 64, 128, 256):
+        center = round(period * mult)
+        if center > len(x) // 2:
+            break
+        if center + 10 >= len(corr):
+            corr = np.fft.irfft(np.abs(np.fft.rfft(x, n)) ** 2)
+        period = (center - 9 + np.argmax(corr[center-9:center+10])) / mult
+    bpm = round(6000 / period, 2)
+    if abs(bpm - round(bpm)) < .035:
+        bpm = round(bpm)
+        period = 6000 / bpm
+    phase = np.rint(np.arange(len(x)) % period).astype(int) % round(period)
+    histogram = np.bincount(phase, weights=flux, minlength=round(period))
+    offset = int(np.argmax(histogram + np.roll(histogram, 1) + np.roll(histogram, -1)))
+    # Onset is measured near the middle of a 64 ms window.
+    confidence = float(np.clip((score.max() - .05) * 1.15, 0, 1))
+    return float(bpm), (offset + 3) / FPS, confidence
+
+
+def grid(bands, bpm, phase, start, end, locked):
+    beat = 60 / bpm
+    step = (32 * beat) if locked else 10.
+    if not locked:
+        phase = start
+    else:
+        # Estimate phrase phase from the changes across adjacent two-beat windows.
+        t = np.arange(phase, end, beat)
+        i = np.clip(np.rint(t * FPS).astype(int) - 3, 0, len(bands))
+        k = round(2 * beat * FPS)
+        sums = np.vstack([np.zeros((1, bands.shape[1])), np.cumsum(np.log1p(bands), axis=0, dtype='d')])
+        delta = np.linalg.norm(2*sums[i] - sums[np.maximum(i-k, 0)] -
+                               sums[np.minimum(i+k, len(bands))], axis=1)
+        delta[(t < start + beat*2) | (t > end - beat*2)] = 0
+        weights = np.bincount(np.arange(len(t)) % 32, weights=delta, minlength=32)
+        phase += beat * int(np.argmax(weights + .55 * np.roll(weights, 16)))
+    points = np.arange(phase, end, step)
+    return np.r_[start, points[(points > start + .35*step) & (points < end - .35*step)], end]
+
+
+def describe(bands, times):
+    idx = np.clip(np.rint(times * FPS).astype(int), 0, len(bands))
+    chunks = [bands[a:b] for a, b in zip(idx, idx[1:])]
+    means = np.array([c.mean(0) for c in chunks])
+    energy = np.linalg.norm(means, axis=1)
+    # A kick-only intro can be louder than a hook. Reward midrange, movement and
+    # spectral breadth independently of overall level.
+    tone = np.linalg.norm(means[:, 3:10], axis=1)
+    shape = np.sqrt(means / np.maximum(means.sum(1, keepdims=True), 1e-6))
+    motion = np.array([np.linalg.norm(c[:, 3:10].std(0)) for c in chunks])
+    quality = (.24*scale(energy) + .36*scale(tone) + .16*scale(shape.sum(1))
+               + .16*scale(motion) + .08*scale(means[:, :3].sum(1)))
+    similarity = np.clip(shape @ shape.T, 0, 1)
+    return quality, energy, similarity
+
+
+def plan(times, q, energy, similarity, target, locked, join):
+    count = len(q)
+    total = times[-1] - times[0]
+    if total <= min(220, target + 10):
+        return [dict(segments=[[float(times[0]), float(times[-1])]], score=1., coverage=1.)]
+    duration = np.diff(times)
+    core = (q >= max(.45, np.percentile(q, 75)))
+    if not core.any():
+        core[:] = True
+    candidates = []
+    # Prefix sums give constant cost per candidate, independent of track length.
+    mass = np.r_[0., np.cumsum(duration * q)]
+    peaks = np.r_[0., np.cumsum(duration * core)]
+    best = int(q.argmax())
+    for a in range(count):
+        for b in range(a + 1, count + 1):
+            length = times[b] - times[a]
+            if length < 160:
+                continue
+            if length <= 300:
+                candidates.append((a, b, b, b))
+            if not (locked and join) or length < target + 20 or length > 900:
+                continue
+            for i in range(a + 3, min(a + 21, b - 3)):
+                if times[i] - times[a] > 255:
+                    break
+                j0 = np.searchsorted(times, times[i] + length - min(300, target+35))
+                j1 = np.searchsorted(times, times[i] + length - max(160, target-30), side='right')
+                for j in range(max(i+2, j0), min(b-2, j1)):
+                    if similarity[i, j] > .96 and similarity[i-1, j-1] > .94:
+                        candidates.append((a, i, j, b))
+    if not candidates:
+        raise ValueError("Не удалось выбрать границы")
+    a, i, j, b = np.array(candidates).T
+    length = times[i]-times[a] + times[b]-times[j]
+    avg = (mass[i]-mass[a] + mass[b]-mass[j]) / length
+    coverage = (peaks[i]-peaks[a] + peaks[b]-peaks[j]) / peaks[-1]
+    kept = ((a <= best) & (best < i)) | ((j <= best) & (best < b))
+    # Prefer starts with a little runway and a natural exit.
+    intro = (a == 0)*.035 + (a > 0)*np.maximum(q[a] - q[a-1], 0)*.08
+    outro = (b == count)*.045 + (1 - q[b-1])*.035
+    miss = np.abs(length - target)
+    penalty = .002*miss + .004*np.maximum(0, miss-10)
+    split = i != j
+    level = np.log(energy + .01)
+    penalty += split * (.092 + .14 * np.abs(level[i-1] - level[j % count]))
+    score = avg*.64 + coverage*.41 + kept*.09 + intro + outro - penalty
+    result = []
+    for k in np.argsort(-score):
+        if not 160 <= length[k] <= 300:
+            continue
+        sections = [[times[a[k]], times[i[k]]]]
+        if split[k]:
+            sections.append([times[j[k]], times[b[k]]])
+        result.append(dict(segments=np.round(sections, 4).tolist(),
+                           score=round(float(score[k]), 4), coverage=round(float(coverage[k]), 3)))
+        if len(result) == 5:
+            break
+    return result
+
+
+def analyze(samples, target=210, join=True):
+    seconds = len(samples) / RATE
+    if seconds < 1:
+        raise ValueError("Слишком короткий сигнал")
+    peak = float(np.max(np.abs(samples)))
+    if not math.isfinite(peak) or peak < .0001:
+        raise ValueError("Нет слышимого сигнала")
+    env = np.abs(samples[:len(samples)//HOP*HOP].reshape(-1, HOP)).max(1)
+    active = np.flatnonzero(env > peak * .003)
+    start, end = max(0., active[0]/FPS-.08), min(seconds, active[-1]/FPS+.25)
+    if end - start < 1:
+        raise ValueError("Нет музыкального фрагмента")
+    bands = spectrum(samples)
+    bpm, phase, confidence = rhythm(bands)
+    locked = confidence >= .38
+    times = grid(bands, bpm, phase, start, end, locked)
+    q, energy, sim = describe(bands, times)
+    choices = plan(times, q, energy, sim, target, locked, join)
+    wave = [int(100 * np.sqrt(part.mean()/peak)) for part in np.array_split(env, min(320, len(env)))]
+    return dict(duration=round(seconds, 4), active_end=round(end,4),
+                bpm=bpm, beat_confidence=round(confidence, 3),
+                waveform=wave, sections=[dict(start=round(float(a), 3), end=round(float(b), 3),
+                interest=round(float(v), 3)) for a,b,v in zip(times, times[1:], q)],
+                alternatives=choices)
