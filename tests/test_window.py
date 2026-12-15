@@ -8,9 +8,8 @@ from pathlib import Path
 @unittest.skipUnless(sys.platform == 'win32','Windows desktop')
 class WindowTest(unittest.TestCase):
     def test_batch_from_window(self):
-        from radio.gui import Window, QApplication, ffmpeg
+        from radio.gui import Window, QApplication, QSettings, ffmpeg
         app = QApplication.instance() or QApplication([])
-        window = Window()
         def wait():
             deadline = time.monotonic()+15
             while window.tasks and time.monotonic()<deadline:
@@ -18,6 +17,7 @@ class WindowTest(unittest.TestCase):
                 time.sleep(.01)
             self.assertFalse(window.tasks)
         with tempfile.TemporaryDirectory() as folder:
+            window = Window(QSettings(str(Path(folder)/'editor.ini'),QSettings.IniFormat))
             source = Path(folder)/'Group - Track.wav'
             ffmpeg('-v','error','-f','lavfi','-i','sine=frequency=320:duration=5',source)
             window.load([folder])

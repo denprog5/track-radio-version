@@ -51,7 +51,15 @@ def unpack(archive, stage, expected):
     return new
 
 
-def prepare(release):
+def prune(home, keep):
+    """Remove copies left by earlier updates. A fresh one may belong to another window."""
+    for old in home.glob('.trv-update-*'):
+        if (old!=keep and old.is_dir() and not old.is_symlink() and not old.is_junction()
+                and time.time()-old.stat().st_mtime > 86400):
+            shutil.rmtree(old,ignore_errors=True)
+
+
+def prepare(release, cancelled=lambda:False):
     if not getattr(sys,'frozen',False):
         raise ValueError('Автообновление доступно в сборке Windows')
     home = Path(sys.executable).parent
@@ -64,7 +72,10 @@ def prepare(release):
         archive = temp/'release.zip'
         url = f"https://github.com/{REPO}/releases/download/{release['tag_name']}/{ASSET}"
         with urlopen(url, timeout=60) as response, archive.open('wb') as f:
-            shutil.copyfileobj(response, f)
+            while block := response.read(1<<18):
+                if cancelled():
+                    raise ValueError('Загрузка обновления остановлена')
+                f.write(block)
         unpack(archive,temp,release['sha256'])
         archive.unlink()
         # A separate copy of the current runtime can run while Windows releases
@@ -80,10 +91,24 @@ def prepare(release):
             elif src.is_file():
                 (backup/name).parent.mkdir(exist_ok=True)
                 shutil.copy2(src,backup/name)
+        prune(home,stage)
         return stage
     except Exception:
         shutil.rmtree(stage,ignore_errors=True)
         raise
+
+
+def restore(moves):
+    for src,dst in reversed(moves):
+        for attempt in range(20):
+            try:
+                src.rename(dst)
+                break
+            except PermissionError:
+                # An antivirus may briefly hold a file that has just appeared.
+                if attempt==19:
+                    raise
+                time.sleep(.1)
 
 
 def swap(stage):
@@ -110,8 +135,7 @@ def swap(stage):
             src.rename(dst)
             moved.append((dst,src))
     except Exception:
-        for src,dst in reversed(moved):
-            src.rename(dst)
+        restore(moved)
         shutil.rmtree(temp,ignore_errors=True)
         raise
     # A lingering Windows file handle must not cause a second swap.
@@ -132,18 +156,25 @@ def finish(restart):
     stage = backup.parent
     if backup.name!='previous' or not stage.name.startswith('.trv-update-'):
         raise ValueError('Неверная папка обновления')
-    for attempt in range(60):
-        try:
-            time.sleep(.5)
-            swap(stage)
-            break
-        except PermissionError:
-            if attempt==59:
-                raise
-    if restart:
-        home = stage.parent
-        subprocess.Popen([str(home/GUI)],cwd=home,
-                         env=dict(os.environ,PYINSTALLER_RESET_ENVIRONMENT='1'))
+    home = stage.parent
+    env = dict(os.environ,PYINSTALLER_RESET_ENVIRONMENT='1')
+    try:
+        for attempt in range(60):
+            try:
+                time.sleep(.5)
+                swap(stage)
+                break
+            except PermissionError:
+                if attempt==59:
+                    raise
+    except Exception:
+        # Another window may hold the files. Reopen the old version without
+        # an automatic check, otherwise it would restart in a loop.
+        env['TRV_SKIP_UPDATE'] = '1'
+        raise
+    finally:
+        if restart:
+            subprocess.Popen([str(home/GUI)],cwd=home,env=env)
 
 
 def install(release):

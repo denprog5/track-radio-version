@@ -15,6 +15,11 @@ from .audio import FORMATS, fades, filename, inspect, metadata, read_source, ren
 WORKERS = min(4, max(1, (os.cpu_count() or 2)//2))
 
 
+def hidden(name):
+    # Names such as "...And Justice" are music. ".git" and "._Song.mp3" are not.
+    return (name.startswith('.') and not name.startswith('..')) or name.startswith('$')
+
+
 def discover(root):
     root = Path(root).resolve(strict=True)
     if root.is_file():
@@ -25,10 +30,10 @@ def discover(root):
     def fail(error):
         raise error
     for folder, dirs, names in os.walk(root, onerror=fail):
-        dirs[:] = [d for d in dirs if d.lower() != 'radio' and not d.startswith('.')
+        dirs[:] = [d for d in dirs if d.lower() not in ('radio','system volume information') and not hidden(d)
                    and not os.path.isjunction(Path(folder)/d)]
         paths.extend(Path(folder)/n for n in names if Path(n).suffix.lower() in FORMATS
-                     and not n.startswith('.') and not (Path(folder)/n).is_symlink())
+                     and not hidden(n) and not (Path(folder)/n).is_symlink())
     return sorted(paths)
 
 
@@ -40,7 +45,7 @@ def validate(segments, duration):
     if len(segments)!=1:
         raise ValueError('Выберите один непрерывный отрезок')
     a,b = segments[0]
-    if not (math.isfinite(a+b) and 0 <= a < b <= duration+.001 and b-a >= .5):
+    if not (math.isfinite(a+b) and 0 <= a < b <= duration+.001 and b-a >= .5-1e-6):
         raise ValueError('Проверьте границы отрезка')
     length = b-a
     if length > 300.0001:
@@ -106,10 +111,11 @@ def sidecar(dest):
 
 def save_report(report):
     output = sidecar(Path(report['output']))
+    text = json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False)
     with NamedTemporaryFile('w', encoding='utf-8', dir=output.parent, delete=False) as f:
         tmp = Path(f.name)
-        json.dump(report, f, ensure_ascii=False, indent=2, allow_nan=False)
     try:
+        tmp.write_text(text, encoding='utf-8')
         tmp.replace(output)
     finally:
         tmp.unlink(missing_ok=True)
@@ -267,9 +273,13 @@ def run(paths, jobs=WORKERS, stop=None, root=None, per_file=None, **options):
             return process(path, **opts)
         except Exception as exc:
             return dict(source=str(path), status='error', error=str(exc))
-    with ThreadPoolExecutor(max_workers=jobs) as pool:
+    pool = ThreadPoolExecutor(max_workers=jobs)
+    try:
         futures = [pool.submit(one, p) for p in paths]
         for future in as_completed(futures):
             result = future.result()
             if result is not None:
                 yield result
+    finally:
+        # Ctrl+C finishes the tracks in progress, not the whole queue.
+        pool.shutdown(cancel_futures=True)

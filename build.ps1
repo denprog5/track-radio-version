@@ -3,6 +3,9 @@ Set-Location $PSScriptRoot
 $python = '.\.venv\Scripts\python.exe'
 $version = & $python -c "from radio import VERSION; print(VERSION)"
 if ($LASTEXITCODE -or $version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid version' }
+# A Conda-based Python keeps the DLLs of ctypes, bz2 and lzma outside its DLLs folder.
+$libraries = Join-Path (& $python -c "import sys; print(sys.base_prefix)") 'Library\bin'
+if (Test-Path -LiteralPath $libraries) { $env:PATH = "$libraries;$env:PATH" }
 $root = Join-Path 'dist' $version
 # Never let PyInstaller clean a directory that may contain a running application.
 if (Test-Path -LiteralPath $root) {

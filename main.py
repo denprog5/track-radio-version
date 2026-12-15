@@ -40,6 +40,13 @@ def cli():
         return 0
     if not a.path or not 1 <= a.jobs <= 16:
         parser.error('Укажите путь и от 1 до 16 потоков')
+    if not a.path.exists():
+        parser.error(f'Путь не найден: {a.path}')
+    if not 160 <= a.target <= 300 or not 1 <= a.choice <= 5:
+        parser.error('Допустимы --target от 160 до 300 секунд и --choice от 1 до 5')
+    if a.report and (a.report.suffix.lower() != '.json' or a.report.name.endswith('.radio.json')
+                     or a.report.exists() or not a.report.resolve().parent.is_dir()):
+        parser.error('Для отчёта нужен новый файл .json в существующей папке')
     if a.action == 'verify':
         paths = sorted(a.path.rglob('*.radio.json')) if a.path.is_dir() else [a.path]
         results = (verify(p, inspect) for p in paths)
@@ -56,8 +63,6 @@ def cli():
         parser.error('Ничего не найдено')
     code = 0
     reports = []
-    if a.report and (a.report.suffix.lower() != '.json' or a.report.name.endswith('.radio.json') or a.report.exists()):
-        parser.error('Для отчёта нужен новый файл .json')
     for result in results:
         reports.append(result)
         if result['status']=='error':
@@ -93,9 +98,14 @@ if __name__ == '__main__':
     elif len(sys.argv)==1 or sys.argv[1]=='gui':
         from radio.gui import launch
         launch()
+    elif sys.stdout is None and all(Path(p).exists() for p in sys.argv[1:]):
+        # Files dropped onto the desktop program or opened with it.
+        from radio.gui import launch
+        launch(sys.argv[1:])
     else:
-        if sys.stdout:
-            sys.stdout.reconfigure(encoding='utf-8')
+        for stream in (sys.stdout,sys.stderr):
+            if stream:
+                stream.reconfigure(encoding='utf-8')
         try:
             sys.exit(cli())
         except Exception as e:

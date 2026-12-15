@@ -1,61 +1,104 @@
+import math
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import threading
 
-from PySide6.QtCore import Qt, QThread, Signal, QRectF, QUrl, QSettings, QStandardPaths
-from PySide6.QtGui import QColor, QPainter, QIcon, QPixmap, QShortcut, QKeySequence
+from PySide6.QtCore import Qt, QThread, Signal, QPointF, QRectF, QSize, QUrl, QSettings, QStandardPaths
+from PySide6.QtGui import (QColor, QPainter, QIcon, QPalette, QPen, QPixmap, QPolygonF, QShortcut,
+    QKeySequence)
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QLabel, QPushButton, QHBoxLayout,
     QVBoxLayout, QFileDialog, QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
-    QComboBox, QProgressBar, QMessageBox, QFrame, QCheckBox)
+    QComboBox, QProgressBar, QMessageBox, QFrame, QCheckBox, QSizePolicy, QStyle,
+    QStyledItemDelegate)
 
 from . import VERSION
-from .audio import ffmpeg, fades, render
+from .audio import FORMATS, ffmpeg, fades, render
 from .batch import discover, run
 from .editing import Draft, points, moved, output_to_source, source_to_output
 from . import update
 
-MINT = '#7cefc3'
-GOLD = '#ffc386'
-DIM = '#90979f'
+BASE = '#142426'
+SCREEN = '#0a1517'
+RAISED = '#21373a'
+LINE = '#34504f'
+TEXT = '#ecf3f0'
+DIM = '#9fb6b1'
+MINT = '#74f0c2'
+GOLD = '#ffc27a'
+RED = '#ff9288'
+VIOLET = '#b9acff'
 STYLE = """
-* { font-family: "Segoe UI"; font-size: 14px; color: #f3f5f6; }
-QMainWindow, QWidget#main { background: #101113; }
-QFrame#card, QTableWidget { background: #191b1e; border: 1px solid #2a2d32; border-radius: 14px; }
-QLabel#brand { font-size: 20px; font-weight: 700; }
-QLabel#heading { font-size: 26px; font-weight: 600; }
-QLabel#muted, QCheckBox { color: #a4abb4; font-size: 13px; }
-QCheckBox::indicator { width:14px; height:14px; background:#26292e; border:1px solid #536161; border-radius:5px; }
-QCheckBox::indicator:checked { background:#7cefc3; border:2px solid #29493e; }
-QPushButton, QComboBox { background: #26292e; border: 1px solid #34383e; padding: 9px 16px; border-radius: 9px; font-weight: 600; }
-QPushButton:hover, QComboBox:hover { background: #30343a; }
-QFrame#card QPushButton, QFrame#card QComboBox { padding: 7px 11px; }
-QPushButton#primary { background: #7cefc3; color: #10251c; border: none; padding: 11px 22px; }
-QPushButton#primary:hover { background: #9ef6d4; }
-QPushButton:disabled, QPushButton#primary:disabled, QComboBox:disabled { background: #202226; color: #626770; }
-QComboBox QAbstractItemView { background:#24272c; selection-background-color:#35524a; }
-QComboBox::drop-down { border:none; width:19px; }
-QTableWidget { outline:none; padding: 6px; selection-background-color:#253732; }
-QTableWidget::item { padding: 0 10px; border: none; }
-QHeaderView::section { color:#979da6; background:#191b1e; border:none; padding:10px; font-size:12px; }
-QScrollBar:vertical { width:8px; background:#191b1e; }
-QScrollBar::handle:vertical { background:#414850; border-radius:4px; min-height:20px; }
-QProgressBar { background:#272a2f; border:0; border-radius:2px; }
-QProgressBar::chunk { background:#7cefc3; border-radius:2px; }
-QToolTip, QMessageBox, QMessageBox QLabel { color:#f3f5f6; background:#222529; }
+* { font-family:"Segoe UI"; font-size:14px; color:%(TEXT)s; }
+QMainWindow, QWidget#main { background:%(BASE)s; }
+QFrame#deck { background:%(SCREEN)s; border:none; }
+QLabel#brand, QLabel#title, QLabel#length, QLabel#clock, QLabel#heading, QPushButton, QComboBox,
+QHeaderView::section { font-family:"Bahnschrift","Segoe UI"; }
+QLabel#brand { font-size:18px; font-weight:600; }
+QLabel#title { font-size:24px; font-weight:600; }
+QLabel#length { font-size:34px; font-weight:600; }
+QLabel#clock { font-size:20px; }
+QLabel#heading { font-size:18px; font-weight:600; }
+QLabel#muted, QCheckBox { color:%(DIM)s; }
+QCheckBox { spacing:8px; padding:4px; border:1px solid transparent; border-radius:5px; }
+QCheckBox:focus { border-color:%(MINT)s; }
+QCheckBox:disabled { color:#5f7874; }
+QCheckBox::indicator, QTableWidget::indicator { width:16px; height:16px; background:%(SCREEN)s;
+    border:1px solid #56736f; border-radius:4px; }
+QCheckBox::indicator:checked, QTableWidget::indicator:checked { background:%(MINT)s;
+    border-color:%(MINT)s; image:url(%(ASSETS)s/check.png); }
+QCheckBox::indicator:disabled, QTableWidget::indicator:disabled { border-color:#34504f; }
+QCheckBox::indicator:checked:disabled, QTableWidget::indicator:checked:disabled { background:#4d8b78; }
+QPushButton, QComboBox { background:%(RAISED)s; border:1px solid %(LINE)s; border-radius:6px;
+    padding:8px 14px; font-size:15px; min-height:20px; }
+QPushButton:hover, QComboBox:hover { background:#2c474a; }
+QPushButton:pressed { background:#19292c; }
+QPushButton:focus, QComboBox:focus { border-color:%(MINT)s; }
+QPushButton:disabled, QComboBox:disabled { background:transparent; color:#5f7874; border-color:#263c3d; }
+QPushButton#flat { background:transparent; border-color:transparent; color:%(DIM)s; }
+QPushButton#flat:hover { color:%(TEXT)s; background:%(RAISED)s; }
+QPushButton#flat:focus { border-color:%(MINT)s; }
+QPushButton#flat:disabled { color:#4d6662; }
+QPushButton#primary { background:%(MINT)s; color:#07261b; border-color:%(MINT)s; font-weight:600;
+    padding:9px 24px; }
+QPushButton#primary:hover { background:#a3f8d9; }
+QPushButton#primary:focus { border-color:white; }
+QPushButton#primary:disabled { background:#294641; color:#7f9c95; border-color:#294641; }
+QComboBox { padding-right:30px; }
+QComboBox::drop-down { border:none; width:28px; }
+QComboBox::down-arrow { image:url(%(ASSETS)s/down.png); width:12px; height:12px; }
+QComboBox QAbstractItemView { background:%(RAISED)s; border:1px solid %(LINE)s; outline:none;
+    selection-background-color:#3a5f5c; }
+QTableWidget { background:%(BASE)s; border:none; outline:none; selection-background-color:%(RAISED)s; }
+QTableWidget::item { padding:0 12px; border:none; }
+QHeaderView, QHeaderView::section { background:%(BASE)s; }
+QHeaderView::section { color:%(DIM)s; border:none; border-bottom:1px solid %(LINE)s;
+    padding:8px 12px; font-size:14px; }
+QScrollBar:vertical { width:10px; background:%(BASE)s; border:none; }
+QScrollBar::handle:vertical { background:#47645f; border-radius:5px; min-height:28px; }
+QScrollBar::add-line, QScrollBar::sub-line { height:0; }
+QProgressBar { background:%(LINE)s; border:none; }
+QProgressBar::chunk { background:%(MINT)s; }
+QToolTip { color:%(TEXT)s; background:%(RAISED)s; border:1px solid %(LINE)s; padding:4px; }
+QMessageBox, QMessageBox QLabel { color:%(TEXT)s; background:%(BASE)s; }
 """
-ROLES = {'main':('Основа','#a4abb4'), 'intro':('Вступление','#97b4ca'),
-         'outro':('Финал','#97b4ca'), 'drum_intro':('Отбивка','#f5bd84'),
-         'drum_outro':('Отбивка','#f5bd84'), 'breakdown':('Яма','#ac9afd'),
-         'transition':('Переход','#d3acdb'), 'break':('Брейк','#79aaff'),
-         'buildup':('Разгон','#ff987e'), 'drop':('Дроп',MINT)}
+ROLES = {'main':('Основа','#8fb5aa'), 'intro':('Вступление','#7f9fb5'),
+         'outro':('Финал','#7f9fb5'), 'drum_intro':('Отбивка','#e3b07a'),
+         'drum_outro':('Отбивка','#e3b07a'), 'breakdown':('Яма','#a793ff'),
+         'transition':('Переход','#dba8e0'), 'break':('Брейк','#74a9ff'),
+         'buildup':('Разгон','#ff8a6e'), 'drop':('Дроп',MINT)}
 REASONS = dict(edge_silence='Тишина на краю',clipped_drop='Срезан дроп',no_drop_kept='Дроп вне монтажа',
                short_source='Короткий оригинал',too_short='Слишком коротко',long_edit='Длинная версия',
                weak_beat='Нестабильный ритм',missed_highlights='Часть пиков вне монтажа',
                strongest_omitted='Пик вне монтажа',weak_edges='Проверить края',
                missing_artist='Нет исполнителя',silence='Есть пауза',peak_over_0='Пик выше 0 dBTP',low_level='Низкий уровень')
+
+
+def reasons(report):
+    return ', '.join(REASONS.get(x,x) for x in report.get('warnings',[]))
 
 
 def stamp(seconds):
@@ -74,13 +117,72 @@ def label(text, name='muted'):
     return w
 
 
-def button(text, fn, primary=False):
+class Line(QLabel):
+    """One line of text that is shortened instead of widening the window."""
+    def __init__(self,text='',name='muted'):
+        super().__init__()
+        self.setText(text)
+        self.setObjectName(name)
+        self.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Fixed)
+
+    def setText(self,text):
+        super().setText(' '.join(text.split()))
+
+    def paintEvent(self,event):
+        p = QPainter(self)
+        p.setPen(self.palette().color(self.foregroundRole()))
+        text = self.fontMetrics().elidedText(self.text(),Qt.ElideRight,self.width())
+        p.drawText(self.rect(),Qt.AlignLeft|Qt.AlignVCenter|Qt.TextSingleLine,text)
+        p.end()
+
+
+def button(text, fn, name=''):
     w = QPushButton(text)
     w.setCursor(Qt.PointingHandCursor)
     w.clicked.connect(fn)
-    if primary:
-        w.setObjectName('primary')
+    w.setObjectName(name)
     return w
+
+
+def glyph(kind, size, color, ratio=1):
+    """Small icons drawn in code, so the build carries no image files."""
+    pix = QPixmap(round(size*ratio),round(size*ratio))
+    pix.fill(Qt.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.scale(pix.width()/16,pix.height()/16)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor(color))
+    if kind=='play':
+        p.drawPolygon(QPolygonF([QPointF(4,2),QPointF(14,8),QPointF(4,14)]))
+    elif kind=='pause':
+        p.drawRect(QRectF(3,2,3.6,12))
+        p.drawRect(QRectF(9.4,2,3.6,12))
+    else:
+        line = dict(check=[(3.5,8.5),(6.7,11.5),(12.5,4.8)],down=[(3,5.5),(8,10.5),(13,5.5)])[kind]
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(color),2,Qt.SolidLine,Qt.RoundCap,Qt.RoundJoin))
+        p.drawPolyline(QPolygonF([QPointF(*xy) for xy in line]))
+    p.end()
+    return pix
+
+
+def icon(kind, color=TEXT):
+    result = QIcon(glyph(kind,16,color))
+    for ratio in (1.5,2,3):
+        result.addPixmap(glyph(kind,16,color,ratio))
+    return result
+
+
+def dress(app):
+    """Style the application. The returned folder must outlive it."""
+    folder = tempfile.TemporaryDirectory(prefix='trv-ui-',ignore_cleanup_errors=True)
+    for kind,color in (('check','#07261b'),('down',DIM)):
+        glyph(kind,16,color).save(f'{folder.name}/{kind}.png')
+        glyph(kind,16,color,2).save(f'{folder.name}/{kind}@2x.png')
+    app.setStyle('Fusion')
+    app.setStyleSheet(STYLE % dict(globals(),ASSETS=Path(folder.name).as_posix()))
+    return folder
 
 
 def logo():
@@ -99,63 +201,91 @@ def logo():
 
 
 class Wave(QWidget):
+    """The source timeline. Bars take the colour of their section."""
     clicked = Signal(float)
     editing = Signal(object)
     edited = Signal(object)
-    report = None
-    cursor = None
-    drag = None
-    snap = True
-    editable = True
+    FOOT = 48
     def __init__(self):
         super().__init__()
-        self.setMinimumHeight(128)
+        self.report = None
+        self.message = ''
+        self.cursor = None
+        self.drag = None
+        self.snap = True
+        self.editable = True
+        self.setMinimumHeight(130)
         self.setMouseTracking(True)
         self.setCursor(Qt.PointingHandCursor)
+
+    def sizeHint(self):
+        return QSize(900,260)
 
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        p.setPen(Qt.NoPen)
-        w,h = self.width(),self.height()-30
+        w,h = self.width(),self.height()-self.FOOT
         r = self.report
         if not r:
+            p.setPen(QColor(DIM))
+            p.drawText(self.rect(),Qt.AlignCenter|Qt.TextWordWrap,self.message)
+            p.end()
             return
+        p.setPen(Qt.NoPen)
+        duration = r['duration']
+        (a,b), = r['segments']
+        left,right = w*a/duration,w*b/duration
+        p.fillRect(QRectF(left,0,right-left,h),QColor('#17302e'))
         values = r['waveform']
-        ranges = [(a/r['duration'], b/r['duration']) for a,b in r['segments']]
-        for a,b in ranges:
-            p.setBrush(QColor('#20332e'))
-            p.drawRoundedRect(QRectF(w*a,0,w*(b-a),h),6,6)
+        rows = r.get('structure',[])
+        pitch = w/len(values)
+        k = 0
         for i,v in enumerate(values):
-            t = (i+.5)/len(values)
-            height = max(3, h*v/105)
-            p.setBrush(QColor(MINT if any(a<=t<=b for a,b in ranges) else '#4c5158'))
-            p.drawRoundedRect(QRectF(t*w,(h-height)/2,max(1,w/len(values)*.69),height),1,1)
-        for pair in ranges:
-            for side,t in enumerate(pair):
-                x = min(w-2,max(0,t*w))
-                p.fillRect(QRectF(x,0,2,h),QColor(MINT))
-                handle = min(w-11,max(0,x-9*side))
-                p.setBrush(QColor(MINT))
-                p.drawRoundedRect(QRectF(handle,0,11,22),3,3)
-                p.fillRect(QRectF(handle+5,6,1,10),QColor('#153931'))
+            t = (i+.5)*duration/len(values)
+            while k+1<len(rows) and t>=rows[k]['end']:
+                k += 1
+            color = QColor(ROLES[rows[k]['kind']][1] if rows else DIM)
+            if not a<=t<=b:
+                color.setAlpha(70)
+            height = max(3,h*v/106)
+            p.fillRect(QRectF(i*pitch,(h-height)/2,max(1,pitch*.68),height),color)
         font = p.font()
-        font.setPixelSize(11)
+        font.setPixelSize(13)
         p.setFont(font)
-        for row in r.get('structure',[]):
+        for row in rows:
             name,tint = ROLES[row['kind']]
-            x = w*row['start']/r['duration']
-            width = w*(row['end']-row['start'])/r['duration']
-            p.fillRect(QRectF(x,h+5,max(1,width-2),4),QColor(tint))
-            if width < p.fontMetrics().horizontalAdvance(name)+2:
-                name = {'drop':'Д','breakdown':'Я','transition':'П','buildup':'↗','drum_intro':'Бит',
-                        'drum_outro':'Бит','break':'Б'}.get(row['kind'],'')
-            if name and width >= p.fontMetrics().horizontalAdvance(name)+2:
+            x = w*row['start']/duration
+            width = w*(row['end']-row['start'])/duration
+            p.fillRect(QRectF(x,h+6,max(1,width-2),4),QColor(tint))
+            if width >= p.fontMetrics().horizontalAdvance(name)+6:
                 p.setPen(QColor(tint))
-                p.drawText(QRectF(x,h+10,width,18),Qt.AlignCenter,name)
+                p.drawText(QRectF(x,h+11,width,18),Qt.AlignLeft|Qt.AlignVCenter,name)
+        self.paint_ruler(p,w,h+30,duration)
+        p.setPen(Qt.NoPen)
+        for side,x in enumerate((left,right)):
+            edge = min(w-2,max(0,x-side*2))
+            p.fillRect(QRectF(edge,0,2,h),QColor(TEXT))
+            handle = min(w-12,max(0,x-12*side))
+            p.setBrush(QColor(TEXT))
+            p.drawRoundedRect(QRectF(handle,0,12,24),2,2)
+            for line in (4,7):
+                p.fillRect(QRectF(handle+line,7,1,10),QColor(SCREEN))
         if self.cursor is not None:
-            p.fillRect(int(self.cursor*w),0,2,h,QColor('white'))
+            x = min(w-1.,max(1.,self.cursor*w))
+            p.fillRect(QRectF(x-1,0,2,h),QColor('white'))
+            p.setBrush(QColor('white'))
+            p.drawPolygon(QPolygonF([QPointF(x-6,h),QPointF(x+6,h),QPointF(x,h-8)]))
         p.end()
+
+    def paint_ruler(self,p,w,top,duration):
+        step = next((s for s in (1,5,10,15,30,60,120,300,600) if s*w/duration>=74),1200)
+        p.setPen(QColor(DIM))
+        for i in range(math.floor(duration/step)+1):
+            x = i*step*w/duration
+            text = stamp(i*step)
+            width = p.fontMetrics().horizontalAdvance(text)
+            if x+width<=w:
+                p.drawText(QRectF(x,top,width+2,18),Qt.AlignLeft|Qt.AlignVCenter,text)
 
     def region_at(self,x):
         if self.report:
@@ -163,12 +293,12 @@ class Wave(QWidget):
             return next((r for r in self.report.get('structure',[]) if r['start']<=t<r['end']),None)
 
     def handle(self,x,y):
-        if not self.report or not self.editable or y>=self.height()-30:
+        if not self.report or not self.editable or y>=self.height()-self.FOOT:
             return None
         candidates = [(abs(x-self.width()*t/self.report['duration']),i,j)
                       for i,pair in enumerate(self.report['segments']) for j,t in enumerate(pair)]
         distance,i,j = min(candidates)
-        if distance <= (11 if y<=22 else 6):
+        if distance <= (13 if y<=24 else 6):
             return (i,j)
 
     def move_handle(self,event):
@@ -218,6 +348,30 @@ class Wave(QWidget):
             self.update()
 
 
+class StatusColor(QStyledItemDelegate):
+    """Keep the colour of a status readable in the selected row too."""
+    def initStyleOption(self,option,index):
+        super().initStyleOption(option,index)
+        brush = index.data(Qt.ForegroundRole)
+        if brush:
+            option.palette.setBrush(QPalette.HighlightedText,brush)
+        option.state &= ~QStyle.State_HasFocus
+
+
+def demo():
+    """An example arrangement for the empty window."""
+    plan = [('drum_intro',30,42),('main',75,66),('breakdown',115,34),('buildup',130,58),('drop',190,94),
+            ('main',225,68),('breakdown',262,30),('buildup',277,60),('drop',330,97),('drum_outro',360,44)]
+    rows,wave,start = [],[],0
+    for kind,end,level in plan:
+        rows.append(dict(kind=kind,start=start,end=end))
+        for i in range(start,end):
+            rise = (i-start)/(end-start)*26 if kind=='buildup' else 0
+            wave.append(min(100,level+rise+9*math.sin(i*1.9)*math.sin(i*.37)))
+        start = end
+    return dict(duration=360,waveform=wave,structure=rows,segments=[[75,277]])
+
+
 class Task(QThread):
     item = Signal(object)
     failed = Signal(str)
@@ -239,8 +393,6 @@ class Window(QMainWindow):
         self.setWindowTitle('Track Radio Version')
         self.setWindowIcon(QIcon(logo()))
         self.setAcceptDrops(True)
-        self.resize(1100,770)
-        self.setMinimumSize(920,675)
         self.paths = []
         self.included = set()
         self.rows = {}
@@ -253,7 +405,8 @@ class Window(QMainWindow):
         self.queued = False
         self.closing = False
         self.staged_update = None
-        self.temp = tempfile.TemporaryDirectory()
+        self.quitting = threading.Event()
+        self.temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.sound_id = 0
         self.player = QMediaPlayer(self)
         self.audio = QAudioOutput(self)
@@ -265,140 +418,202 @@ class Window(QMainWindow):
         self.cursor_seconds = 0.
         main = QWidget()
         main.setObjectName('main')
+        main.setFocusPolicy(Qt.ClickFocus)
         self.setCentralWidget(main)
         body = QVBoxLayout(main)
-        body.setContentsMargins(30,24,30,22)
-        body.setSpacing(16)
+        body.setContentsMargins(0,0,0,0)
+        body.setSpacing(0)
+
         top = QHBoxLayout()
+        top.setContentsMargins(28,14,28,14)
+        top.setSpacing(8)
         mark = QLabel()
-        mark.setPixmap(logo().scaled(36,36,Qt.KeepAspectRatio,Qt.SmoothTransformation))
+        pix = logo()
+        pix.setDevicePixelRatio(3)
+        mark.setPixmap(pix)
         top.addWidget(mark)
-        top.addSpacing(5)
+        top.addSpacing(4)
         top.addWidget(label('Track Radio Version','brand'))
-        top.addStretch()
-        self.version = button('v'+VERSION, self.check_update)
+        self.version = button('v'+VERSION,lambda:self.check_update(),'flat')
         self.version.setToolTip('Проверить обновления')
         top.addWidget(self.version)
-        self.home_button = button('Стартовая папка',self.choose_home)
+        top.addStretch()
+        self.home_button = button('Стартовая папка',self.choose_home,'flat')
         self.home_button.setToolTip(self.home_folder())
-        top.addWidget(self.home_button)
-        self.open_file = button('Файлы', self.pick_files)
-        self.open_dir = button('Папка', self.pick_folder)
-        top.addWidget(self.open_file)
-        top.addWidget(self.open_dir)
+        self.open_file = button('Открыть файлы',self.pick_files)
+        self.open_dir = button('Открыть папку',self.pick_folder)
+        for widget in (self.home_button,self.open_file,self.open_dir):
+            top.addWidget(widget)
         body.addLayout(top)
-        controls = QHBoxLayout()
-        self.count = label('Очередь','heading')
-        controls.addWidget(self.count)
-        controls.addSpacing(10)
-        self.all_tracks = QCheckBox('Все')
-        self.all_tracks.setToolTip('Выбрать все треки для экспорта или снять выбор')
-        self.all_tracks.clicked.connect(self.select_all_tracks)
-        self.all_tracks.hide()
-        controls.addWidget(self.all_tracks)
-        controls.addStretch()
-        self.trim = QCheckBox('Только тишина')
-        self.trim.setToolTip('Оставить всю музыку и паузы внутри трека · до 5:00')
-        self.trim.toggled.connect(self.reanalyze)
-        controls.addWidget(self.trim)
-        controls.addSpacing(10)
-        controls.addWidget(label('Ориентир'))
-        self.target = QComboBox()
-        for value in (180,200,210,220,240,270):
-            self.target.addItem(stamp(value)+'   ▾', value)
-        self.target.setCurrentIndex(2)
-        self.target.setToolTip('Гибкая длительность · автоматически до 5:00')
-        self.target.currentIndexChanged.connect(self.reanalyze)
-        controls.addWidget(self.target)
-        self.go = button('Сделать радио', self.start_batch, True)
-        controls.addWidget(self.go)
-        body.addLayout(controls)
-        self.progress = QProgressBar()
-        self.progress.setFixedHeight(4)
-        self.progress.setTextVisible(False)
-        self.progress.setValue(0)
-        body.addWidget(self.progress)
+
         self.empty = QFrame()
-        self.empty.setObjectName('card')
+        self.empty.setObjectName('deck')
         box = QVBoxLayout(self.empty)
-        box.addStretch()
-        for text,kind in [('Перетащите музыку сюда','brand'),
-                          ('Файлы или папка со всеми вложенными треками','muted')]:
+        box.setContentsMargins(28,36,28,36)
+        box.setSpacing(10)
+        sample = Wave()
+        sample.report = demo()
+        sample.setAttribute(Qt.WA_TransparentForMouseEvents)
+        sample.setMaximumHeight(460)
+        box.addStretch(1)
+        box.addWidget(sample,6)
+        box.addSpacing(26)
+        for text,kind in [('Перетащите сюда треки или папку','title'),
+                          ('Программа разметит структуру и выберет непрерывный отрезок для эфира. '
+                           'Оригиналы не меняются.','muted')]:
             w = label(text,kind)
             w.setAlignment(Qt.AlignCenter)
             box.addWidget(w)
-        box.addStretch()
+        box.addStretch(1)
         body.addWidget(self.empty,1)
+
+        self.card = QFrame()
+        self.card.setObjectName('deck')
+        layout = QVBoxLayout(self.card)
+        layout.setContentsMargins(28,18,28,18)
+        layout.setSpacing(14)
+        head = QHBoxLayout()
+        head.setSpacing(18)
+        names = QVBoxLayout()
+        names.setSpacing(2)
+        self.title = Line('','title')
+        self.facts = Line()
+        names.addWidget(self.title)
+        names.addWidget(self.facts)
+        head.addLayout(names,1)
+        self.variant = QComboBox()
+        self.variant.setToolTip('Варианты автоматического монтажа')
+        self.variant.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        self.variant.currentIndexChanged.connect(self.choose)
+        head.addWidget(self.variant,0,Qt.AlignVCenter)
+        self.info = label('')
+        self.info.setToolTip('Выбранный отрезок оригинала')
+        head.addWidget(self.info,0,Qt.AlignVCenter)
+        self.length = label('','length')
+        self.length.setToolTip('Длина радио-версии')
+        head.addWidget(self.length,0,Qt.AlignVCenter)
+        layout.addLayout(head)
+        self.wave = Wave()
+        self.wave.clicked.connect(self.seek)
+        self.wave.editing.connect(self.describe_edit)
+        self.wave.edited.connect(self.edit)
+        layout.addWidget(self.wave,1)
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        self.icons = {False:icon('play'),True:icon('pause')}
+        self.play = button('',self.toggle)
+        self.play.setIcon(self.icons[False])
+        self.play.setAccessibleName('Воспроизведение')
+        self.play.setToolTip('Слушать оригинал с курсора / пауза (Пробел)')
+        self.clock = label('0:00.0','clock')
+        self.clock.setMinimumWidth(78)
+        self.clock.setAlignment(Qt.AlignCenter)
+        self.preview = button('Слушать результат',lambda:self.listen_edit())
+        self.preview.setToolTip('Прослушать выбранный отрезок с затуханиями')
+        self.mark_in = button('Начало',lambda:self.at_cursor(0))
+        self.mark_out = button('Конец',lambda:self.at_cursor(1))
+        self.mark_in.setToolTip('Поставить начало на курсор (I)')
+        self.mark_out.setToolTip('Поставить конец на курсор (O)')
+        self.snap = QCheckBox('Привязка')
+        self.snap.setChecked(self.settings.value('snap',True,type=bool))
+        self.snap.setToolTip('К границам секций и фраз. Alt временно отключает')
+        self.wave.snap = self.snap.isChecked()
+        self.snap.toggled.connect(self.set_snap)
+        self.undo = button('Отменить',self.revert,'flat')
+        self.undo.setToolTip('Отменить последнюю правку (Ctrl+Z)')
+        self.reset = button('Авто',lambda:self.edit(None),'flat')
+        self.reset.setToolTip('Вернуть автоматический монтаж этого трека')
+        self.apply = button('Сделать трек',lambda:self.start_batch(True))
+        self.apply.setToolTip('Сохранить только этот трек')
+        self.folder = button('Показать файл',self.open_result)
+        for widget in (self.play,self.clock,self.preview):
+            actions.addWidget(widget)
+        actions.addStretch()
+        for widget in (self.mark_in,self.mark_out,self.snap,self.undo,self.reset):
+            actions.addWidget(widget)
+        actions.addStretch()
+        for widget in (self.folder,self.apply):
+            actions.addWidget(widget)
+        layout.addLayout(actions)
+        self.card.hide()
+        body.addWidget(self.card,5)
+
+        self.progress = QProgressBar()
+        self.progress.setFixedHeight(3)
+        self.progress.setTextVisible(False)
+        self.progress.setValue(0)
+        body.addWidget(self.progress)
+
+        self.library = QWidget()
+        shelf = QVBoxLayout(self.library)
+        shelf.setContentsMargins(28,14,28,0)
+        shelf.setSpacing(10)
+        controls = QHBoxLayout()
+        controls.setContentsMargins(9,0,0,0)
+        controls.setSpacing(10)
+        self.all_tracks = QCheckBox('Все')
+        self.all_tracks.setToolTip('Отметить все треки или снять отметки')
+        self.all_tracks.clicked.connect(self.select_all_tracks)
+        controls.addWidget(self.all_tracks)
+        self.count = label('','heading')
+        controls.addWidget(self.count)
+        self.halt = button('',self.toggle_analysis,'flat')
+        self.halt.hide()
+        controls.addWidget(self.halt)
+        controls.addStretch()
+        self.trim = QCheckBox('Только тишина')
+        self.trim.setToolTip('Убрать тишину по краям и оставить всю музыку, до 5:00')
+        self.trim.toggled.connect(self.reanalyze)
+        controls.addWidget(self.trim)
+        controls.addSpacing(8)
+        controls.addWidget(label('Ориентир'))
+        self.target = QComboBox()
+        for value in (180,200,210,220,240,270):
+            self.target.addItem(stamp(value), value)
+        self.target.setCurrentIndex(2)
+        self.target.setToolTip('Примерная длина радио-версии. Музыка важнее точного времени')
+        self.target.currentIndexChanged.connect(self.reanalyze)
+        controls.addWidget(self.target)
+        controls.addSpacing(8)
+        self.go = button('Сделать радио',lambda:self.start_batch(),'primary')
+        controls.addWidget(self.go)
+        shelf.addLayout(controls)
         self.table = QTableWidget(0,5)
-        self.table.setHorizontalHeaderLabels(['ТРЕК','BPM','ИСХОДНИК','РАДИО','СТАТУС'])
+        self.table.setHorizontalHeaderLabels(['Трек','BPM','Исходник','Радио','Статус'])
+        header = self.table.horizontalHeader()
+        header.setHighlightSections(False)
+        header.setSectionResizeMode(0,QHeaderView.Stretch)
+        for column,width in ((1,90),(2,110),(3,110),(4,170)):
+            header.setSectionResizeMode(column,QHeaderView.Fixed)
+            self.table.setColumnWidth(column,width)
+        for column in range(5):
+            self.table.horizontalHeaderItem(column).setTextAlignment(
+                Qt.AlignVCenter|(Qt.AlignRight if 0<column<4 else Qt.AlignLeft))
         self.table.verticalHeader().hide()
-        self.table.verticalHeader().setDefaultSectionSize(46)
-        self.table.horizontalHeader().setSectionResizeMode(0,QHeaderView.Stretch)
-        self.table.setColumnWidth(1,75)
-        self.table.setColumnWidth(4,148)
+        self.table.verticalHeader().setDefaultSectionSize(40)
+        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.table.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.table.setItemDelegate(StatusColor(self.table))
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.table.setShowGrid(False)
         self.table.itemSelectionChanged.connect(self.detail)
         self.table.itemChanged.connect(self.track_checked)
-        self.table.hide()
-        body.addWidget(self.table,1)
-        self.card = QFrame()
-        self.card.setObjectName('card')
-        layout = QVBoxLayout(self.card)
-        layout.setContentsMargins(20,14,20,14)
-        editbar = QHBoxLayout()
-        self.info = label('')
-        editbar.addWidget(self.info,1)
-        self.snap = QCheckBox('Привязка')
-        self.snap.setChecked(self.settings.value('snap',True,type=bool))
-        self.snap.setToolTip('К границам секций и фраз · Alt временно отключает')
-        editbar.addWidget(self.snap)
-        self.mark_in = button('Начало',lambda:self.at_cursor(0))
-        self.mark_out = button('Конец',lambda:self.at_cursor(1))
-        self.mark_in.setToolTip('Поставить левую границу на курсор · I')
-        self.mark_out.setToolTip('Поставить правую границу на курсор · O')
-        self.undo = button('↶',self.revert)
-        self.undo.setToolTip('Отменить правку · Ctrl+Z')
-        self.reset = button('Авто',lambda:self.edit(None))
-        self.reset.setToolTip('Вернуть автоматический монтаж этого трека')
-        for w in (self.mark_in,self.mark_out,self.undo,self.reset):
-            editbar.addWidget(w)
-        layout.addLayout(editbar)
-        self.wave = Wave()
-        self.wave.snap = self.snap.isChecked()
-        self.snap.toggled.connect(self.set_snap)
-        self.wave.clicked.connect(self.seek)
-        self.wave.editing.connect(self.describe_edit)
-        self.wave.edited.connect(self.edit)
-        self.wave.setToolTip('Щелчок — поставить курсор · Пробел — слушать')
-        layout.addWidget(self.wave)
-        actions = QHBoxLayout()
-        self.variant = QComboBox()
-        self.variant.currentIndexChanged.connect(self.choose)
-        self.apply = button('Сделать трек',lambda:self.start_batch(True))
-        self.play = button('▶',self.toggle)
-        self.play.setToolTip('Воспроизведение / пауза · Пробел')
-        self.clock = label('0:00.0')
-        self.clock.setMinimumWidth(54)
-        self.preview = button('▶  Радио',lambda:self.listen_edit())
-        self.preview.setToolTip('Прослушать выбранный монтаж с затуханиями')
-        self.folder = button('Папка',self.open_result)
-        for widget in (self.play,self.clock,self.preview):
-            actions.addWidget(widget)
-        actions.addStretch()
-        for widget in (self.variant,self.apply,self.folder):
-            actions.addWidget(widget)
-        layout.addLayout(actions)
-        self.card.hide()
-        body.addWidget(self.card)
+        shelf.addWidget(self.table,1)
+        self.library.hide()
+        body.addWidget(self.library,6)
+
         foot = QHBoxLayout()
-        self.status = label('Оригиналы сохраняются')
-        foot.addWidget(self.status)
-        foot.addStretch()
-        foot.addWidget(label('MP3   /   320 кбит/с   /   Radio'))
+        foot.setContentsMargins(28,9,28,11)
+        foot.setSpacing(24)
+        self.status = Line('Готово к работе')
+        foot.addWidget(self.status,1)
+        foot.addWidget(label('MP3 320 кбит/с, папка Radio рядом с оригиналом'))
         body.addLayout(foot)
+        self.setMinimumSize(1040,640)
+        self.restore_size()
+        main.setFocus()
         self.go.setEnabled(False)
         self.player.positionChanged.connect(self.advance)
         self.player.mediaStatusChanged.connect(self.media_ready)
@@ -413,8 +628,19 @@ class Window(QMainWindow):
             shortcut.setAutoRepeat(key in ('Left','Right'))
             shortcut.activated.connect(fn)
             self.shortcuts.append(shortcut)
-        if getattr(sys,'frozen',False):
+        # Set by the updater after it failed to replace files in use.
+        skip = os.environ.pop('TRV_SKIP_UPDATE','')
+        if getattr(sys,'frozen',False) and not skip:
             self.check_update(True)
+
+    def restore_size(self):
+        geometry = self.settings.value('geometry')
+        if geometry and self.restoreGeometry(geometry):
+            return
+        area = QApplication.primaryScreen().availableGeometry()
+        size = QSize(min(1600,round(area.width()*.88)),min(1020,round(area.height()*.9)))
+        self.resize(size.expandedTo(self.minimumSize()))
+        self.move(area.center()-self.rect().center())
 
     def task(self, func, item, done=None, quiet=False):
         task = Task(func,self)
@@ -431,6 +657,8 @@ class Window(QMainWindow):
         task.start()
 
     def error(self, text):
+        if self.closing:
+            return
         QMessageBox.warning(self, 'Track Radio Version',text)
 
     def check_update(self, automatic=False):
@@ -444,13 +672,14 @@ class Window(QMainWindow):
             if self.staged_update is None:
                 self.version.setEnabled(True)
                 self.version.setText('v'+VERSION)
-            elif not self.paths and not self.busy and not self.tasks and not self.closing:
+            elif (not self.paths and not self.busy and not self.tasks and not self.closing
+                  and not QApplication.activeModalWidget()):
                 self.apply_update(True)
 
         def found(release):
             if release:
                 self.version.setText('Обновление…')
-                self.task(lambda:[update.prepare(release)],ready,downloaded,automatic)
+                self.task(lambda:[update.prepare(release,self.quitting.is_set)],ready,downloaded,automatic)
             elif not automatic:
                 self.status.setText('Установлена последняя версия')
         self.task(lambda:[update.check()],found,
@@ -488,7 +717,7 @@ class Window(QMainWindow):
             self.settings.setValue('homeFolder',folder)
             self.settings.sync()
             self.home_button.setToolTip(folder)
-            self.status.setText('Стартовая папка · '+self.fontMetrics().elidedText(folder,Qt.ElideMiddle,400))
+            self.status.setText('Стартовая папка: '+folder)
 
     def pick_folder(self):
         folder = QFileDialog.getExistingDirectory(self,'Папка с музыкой',self.home_folder())
@@ -504,8 +733,20 @@ class Window(QMainWindow):
         self.stop_sound()
         self.lock('search')
         self.status.setText('Поиск музыки…')
-        self.task(lambda:[sorted(set(p for r in roots for p in discover(r)))],
-                  self.populate,self.reanalyze)
+        found = []
+        def search():
+            # Covers and playlists often come along with the tracks.
+            music = [r for r in roots if not Path(r).is_file() or Path(r).suffix.lower() in FORMATS]
+            yield sorted(set(p for r in music for p in discover(r)))
+        def done():
+            if found and not self.closing:
+                self.populate(found)
+                self.reanalyze()
+            else:
+                self.lock(False)
+                self.status.setText('Музыка не найдена. Очередь не изменилась' if self.paths
+                                    else 'Музыка не найдена. Выберите другую папку или файлы')
+        self.task(search,lambda paths:found.extend(paths),done)
 
     def populate(self, paths):
         self.stop_sound()
@@ -522,14 +763,14 @@ class Window(QMainWindow):
                 item.setToolTip(str(p))
                 if j==0:
                     item.setCheckState(Qt.Checked)
+                elif j<4:
+                    item.setTextAlignment(Qt.AlignRight|Qt.AlignVCenter)
                 self.table.setItem(i,j,item)
-        self.all_tracks.setVisible(bool(paths))
         self.update_selection()
         self.empty.setVisible(not paths)
-        self.table.setVisible(bool(paths))
-        self.card.hide()
+        self.card.setVisible(bool(paths))
+        self.library.setVisible(bool(paths))
         self.progress.setValue(0)
-        self.status.setText('Готово к обработке' if paths else 'Нет аудиофайлов')
 
     def track_checked(self,item):
         if item.column()!=0:
@@ -552,7 +793,7 @@ class Window(QMainWindow):
 
     def update_selection(self):
         count = len(self.included)
-        self.count.setText(f'Треки  ·  {count}/{len(self.paths)}' if self.paths else 'Очередь')
+        self.count.setText(f'Выбрано {count} из {len(self.paths)}')
         self.all_tracks.setChecked(bool(count) and count==len(self.paths))
         if self.busy!='export':
             if not count:
@@ -563,7 +804,17 @@ class Window(QMainWindow):
 
     def update_single(self):
         r = self.current()
-        enabled = not self.busy and self.table.currentRow() in self.included and 'segments' in r
+        ready = 'segments' in r
+        editable = ready and self.wave.editable
+        for widget in (self.play,self.preview):
+            widget.setEnabled(ready)
+        for widget in (self.variant,self.mark_in,self.mark_out):
+            widget.setEnabled(editable)
+        self.reset.setEnabled(editable and self.draft().manual is not None)
+        self.undo.setEnabled(editable and bool(self.draft().undo))
+        self.variant.setVisible(ready)
+        self.folder.setVisible('output' in r)
+        enabled = ready and not self.busy and self.table.currentRow() in self.included
         saved = enabled and 'output' in r and self.draft().spans(r)==r['segments']
         self.apply.setEnabled(bool(enabled and not saved))
 
@@ -582,24 +833,45 @@ class Window(QMainWindow):
         self.go.setEnabled(bool(self.included) and mode!='search')
         self.go.setText('Остановить' if mode=='export' else 'Сделать радио')
         self.wave.editable = mode not in ('export','search') and not self.trim.isChecked()
-        self.variant.setEnabled(self.wave.editable)
         self.update_single()
-        for widget in (self.mark_in,self.mark_out,self.reset,self.undo):
-            widget.setEnabled(self.wave.editable)
+        unmarked = any(i not in self.rows for i in range(len(self.paths)))
+        self.halt.setVisible(mode=='analyze' or (not mode and unmarked))
+        self.halt.setEnabled(True)
+        self.halt.setText('Остановить анализ' if mode=='analyze' else 'Продолжить анализ')
 
     def reanalyze(self):
         if self.closing or not self.paths:
             self.lock(False)
             return
-        self.stop_sound()
         self.rows.clear()
-        self.wave.drag = None
-        self.card.hide()
         self.queued = False
-        for i in range(len(self.paths)):
-            self.table.item(i,4).setText('Анализ…')
+        self.mark_pending('Анализ…')
         self.lock('analyze')
+        self.detail()
         self.start_work(self.paths,True)
+
+    def mark_pending(self,text):
+        for i in range(len(self.paths)):
+            if i not in self.rows:
+                item = self.table.item(i,4)
+                item.setText(text)
+                item.setToolTip(str(self.paths[i]))
+                item.setForeground(QColor(DIM))
+
+    def toggle_analysis(self):
+        """Stop a long analysis and keep what is ready, or finish the rest."""
+        if self.busy=='analyze':
+            self.stop.set()
+            self.queued = False
+            self.halt.setEnabled(False)
+            self.go.setEnabled(False)
+            self.status.setText('Завершаю текущие треки…')
+        elif not self.busy:
+            self.mark_pending('Анализ…')
+            self.lock('analyze')
+            if 'segments' not in self.current():
+                self.detail()
+            self.start_work([p for i,p in enumerate(self.paths) if i not in self.rows],True)
 
     def start_batch(self, single=False):
         if self.busy=='analyze':
@@ -635,14 +907,22 @@ class Window(QMainWindow):
                 i = self.index[path]
                 overrides[path] = dict(segments=None if trim_only else self.drafts[i].manual,prepared=self.rows[i])
         def done():
+            if preview:
+                self.mark_pending('Не размечен')
             self.lock(False)
+            self.progress.setValue(0)
             errors = sum(r['status']=='error' for r in self.completed.values())
             saved = sum('output' in r for r in self.completed.values())
             review = sum(r['status']=='review' for r in self.completed.values())
-            title = f'Проанализировано {len(self.completed)-errors}' if preview else f'Сохранено {saved}'
-            self.status.setText(f'{title}    ·    Прослушать {review}    ·    Ошибки {errors}')
-            if self.wave.drag is None:
+            title = f'Размечено: {len(self.completed)-errors}' if preview else f'Сохранено: {saved}'
+            check = 'проверить' if preview else 'прослушать'
+            if self.table.currentRow()<0:
+                self.table.selectRow(0)
+            if 'segments' not in self.current():
+                self.detail()
+            elif self.wave.drag is None:
                 self.draw_variant()
+            self.status.setText(f'{title}, {check}: {review}, ошибок: {errors}')
             if preview and self.queued and not self.stop.is_set() and not self.closing:
                 self.queued = False
                 self.start_batch()
@@ -651,42 +931,49 @@ class Window(QMainWindow):
 
     def received(self,r):
         i = self.index[Path(r['source'])]
+        before = self.rows.get(i,{})
+        if 'error' in r and 'segments' in before:
+            # A failed export must not discard the analysis. The user can retry.
+            r = {k:v for k,v in before.items() if k not in ('output','qc','cached')} | r
         self.rows[i] = r
         self.completed[i] = r
         if 'segments' in r:
             if i not in self.drafts or self.drafts[i].source!=r['key'][1:4]:
                 self.drafts[i] = Draft(r,self.settings)
-            self.table.item(i,1).setText(str(r['bpm']))
+            self.table.item(i,1).setText(f"{r['bpm']:g}")
             self.table.item(i,2).setText(stamp(r['duration']))
             self.table.item(i,0).setText(' - '.join(filter(None,(r['tags'].get('artist'),r['tags']['title']))))
         self.refresh_row(i)
         self.progress.setValue(self.progress.value()+1)
         if self.table.currentRow()<0:
-            self.table.selectRow(i)
+            if 'segments' in r:
+                self.table.selectRow(i)
         elif self.table.currentRow()==i:
             self.detail()
 
     def refresh_row(self,i):
         r = self.rows[i]
         if 'segments' not in r:
-            status,color = 'Ошибка','#fe8585'
-            self.table.item(i,3).setText('—')
+            status,color = 'Ошибка',RED
+            for column in (1,2,3):
+                self.table.item(i,column).setText('—')
         else:
             spans = self.drafts[i].spans(r)
             saved = 'output' in r and spans==r['segments']
             self.table.item(i,3).setText(stamp(sum(b-a for a,b in spans)))
-            if saved:
+            if 'error' in r:
+                status,color = 'Ошибка',RED
+            elif saved:
                 status,color = ('Прослушать',GOLD) if r['warnings'] else ('Готово',MINT)
             elif self.drafts[i].manual and not r['trim_only']:
-                status,color = 'Вручную','#b9acff'
+                status,color = 'Вручную',VIOLET
             elif r['warnings']:
                 status,color = 'Проверить',GOLD
             else:
                 status,color = 'Размечено',DIM
         self.table.item(i,4).setText(status)
         self.table.item(i,4).setForeground(QColor(color))
-        alerts = ' · '.join(REASONS.get(x,x) for x in r.get('warnings',[]))
-        self.table.item(i,4).setToolTip(r.get('error') or alerts or r.get('output',r['source']))
+        self.table.item(i,4).setToolTip(r.get('error') or reasons(r) or r.get('output',r['source']))
 
     def current(self):
         return self.rows.get(self.table.currentRow(),{})
@@ -701,9 +988,18 @@ class Window(QMainWindow):
         self.cursor_seconds = 0.
         self.clock.setText('0:00.0')
         r = self.current()
-        self.card.setVisible('segments' in r)
+        row = self.table.currentRow()
+        self.title.setText(self.table.item(row,0).text() if row>=0 else 'Анализ треков')
         if 'error' in r:
-            self.status.setText(r['error'][:100])
+            self.status.setText(r['error'])
+        if 'segments' not in r:
+            self.wave.report = None
+            self.wave.message = r.get('error') or ('Анализ…' if self.busy=='analyze' else
+                                                  'Трек ещё не размечен' if row>=0 else '')
+            self.wave.update()
+            for widget in (self.facts,self.info,self.length):
+                widget.setText('')
+            self.update_single()
         self.draw_variant()
 
     def draw_variant(self):
@@ -720,27 +1016,31 @@ class Window(QMainWindow):
         for i,c in enumerate(r['alternatives']):
             variant = spans if i==0 and draft.manual is None else c['segments']
             length = sum(b-a for a,b in variant)
-            self.variant.addItem(f'Вариант {i+1}  ·  {stamp(length)}   ▾')
-            if variant==spans:
+            self.variant.addItem(f'Вариант {i+1}, {stamp(length)}')
+            if variant==spans and index==-1:
                 index = i
         if index==-1:
-            self.variant.addItem('Вручную   ▾')
+            self.variant.addItem('Вручную')
             index = self.variant.count()-1
         self.variant.setCurrentIndex(index)
         self.variant.blockSignals(False)
-        self.reset.setEnabled(self.wave.editable and draft.manual is not None)
-        self.undo.setEnabled(self.wave.editable and bool(draft.undo))
         self.update_single()
-        self.folder.setVisible('output' in r)
         self.describe_edit(spans)
-        self.info.setToolTip(' · '.join(REASONS.get(x,x) for x in r['warnings']) if spans==r['segments'] else '')
+        self.title.setText(self.table.item(self.table.currentRow(),0).text())
+        # Warnings describe the analysed or exported cut, not a later manual edit.
+        alerts = reasons(r) if spans==r['segments'] else ''
+        facts = f"{r['bpm']:g} BPM, оригинал {stamp(r['duration'])}"
+        note,color = (r['error'],RED) if 'error' in r else (alerts,GOLD if alerts else DIM)
+        self.facts.setText(facts+('. '+note if note else ''))
+        self.facts.setStyleSheet('color: '+color)
+        self.facts.setToolTip(note)
 
     def describe_edit(self,spans):
         (a,b), = spans
         length = b-a
-        text = f'{precise(a)} – {precise(b)}'
-        self.info.setText(f'{text}    ·    {precise(length)}')
-        self.info.setStyleSheet('color: '+(GOLD if length>280 or length<160 else MINT))
+        self.info.setText(f'{precise(a)} – {precise(b)}')
+        self.length.setText(precise(length))
+        self.length.setStyleSheet('color: '+(GOLD if length>280 or length<160 else MINT))
 
     def set_snap(self,checked):
         self.wave.snap = checked
@@ -755,6 +1055,7 @@ class Window(QMainWindow):
         if not self.wave.editable or 'segments' not in self.current():
             return
         self.stop_sound()
+        self.current().pop('error',None)
         self.draft().set(spans)
         self.refresh_row(self.table.currentRow())
         self.draw_variant()
@@ -762,6 +1063,7 @@ class Window(QMainWindow):
     def revert(self):
         if self.wave.editable and 'segments' in self.current():
             self.stop_sound()
+            self.current().pop('error',None)
             self.draft().revert()
             self.refresh_row(self.table.currentRow())
             self.draw_variant()
@@ -774,7 +1076,11 @@ class Window(QMainWindow):
         self.edit(moved(spans,(0,side),self.cursor_seconds,r['duration'],points(r,side) if self.wave.snap else ()))
 
     def open_result(self):
-        os.startfile(str(Path(self.current()['output']).parent))
+        path = Path(self.current()['output'])
+        if path.exists():
+            subprocess.Popen(f'explorer /select,"{path}"')
+        else:
+            self.status.setText('Файл перемещён или удалён: '+str(path))
 
     def stop_sound(self):
         self.sound_id += 1
@@ -793,7 +1099,7 @@ class Window(QMainWindow):
 
     def play_state(self,*_):
         active = self.rendering or self.pending_play is not None or self.player.isPlaying()
-        self.play.setText('Ⅱ' if active else '▶')
+        self.play.setIcon(self.icons[bool(active)])
 
     def place(self,t):
         self.cursor_seconds = max(0.,min(t,self.current()['duration']))
@@ -845,7 +1151,7 @@ class Window(QMainWindow):
     def media_error(self,code,description):
         self.pending_play = None
         self.play_state()
-        self.status.setText('Воспроизведение · '+description[:90])
+        self.status.setText('Не удалось воспроизвести: '+description)
 
     def play_file(self,path,start,segments=None):
         self.playing_edit = segments
@@ -896,6 +1202,8 @@ class Window(QMainWindow):
 
     def closeEvent(self,e):
         self.closing = True
+        self.quitting.set()
+        self.settings.setValue('geometry',self.saveGeometry())
         self.stop_sound()
         if self.tasks:
             self.stop.set()
@@ -910,10 +1218,13 @@ class Window(QMainWindow):
             e.accept()
 
 
-def launch():
+def launch(paths=()):
     app = QApplication(sys.argv)
-    app.setStyle('Fusion')
-    app.setStyleSheet(STYLE)
+    assets = dress(app)
     w = Window()
     w.show()
-    sys.exit(app.exec())
+    if paths:
+        w.load(list(paths))
+    code = app.exec()
+    assets.cleanup()
+    sys.exit(code)

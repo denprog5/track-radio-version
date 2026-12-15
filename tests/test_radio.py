@@ -1,12 +1,16 @@
 import hashlib
 from pathlib import Path
 import tempfile
+import time
 import unittest
+from unittest.mock import patch
 import zipfile
 
+from mutagen import id3
+from mutagen.flac import FLAC
 import numpy as np
 
-from main import verify
+from main import cli, verify
 from radio.analysis import RATE, analyze, decay_end, drum_intro
 from radio.audio import clean_title, fades, ffmpeg, inspect, metadata
 from radio.batch import discover, process, run, sidecar, validate
@@ -110,6 +114,52 @@ class IO(unittest.TestCase):
                     self.assertEqual(report['qc']['artist'],'Тест')
         self.assertEqual(len(discover(self.root)),9)
         self.assertEqual(len(list((self.root/'Radio').glob('*.mp3'))),9)
+
+    def test_several_artists_and_year(self):
+        path = self.create('mp3')
+        tags = id3.ID3()
+        tags.add(id3.TPE1(encoding=3,text=['Анна','Борис']))
+        tags.add(id3.TIT2(encoding=3,text='Дуэт'))
+        tags.add(id3.TDRC(encoding=3,text='2021-05-02'))
+        tags.save(path)
+        song = self.create('flac')
+        info = FLAC(song)
+        info['artist'] = ['Анна','Борис']
+        info.save()
+        self.assertEqual(metadata(song)[0]['artist'],'Анна, Борис')
+        output = Path(process(path)['output'])
+        self.assertEqual(output.name,'Анна, Борис - Дуэт.mp3')
+        saved = id3.ID3(output,translate=False)
+        self.assertEqual(str(saved['TYER']),'2021')
+        self.assertNotIn('TDRC',saved)
+
+    def test_discover_skips_system_folders_only(self):
+        for name in ('$RECYCLE.BIN/$R1.mp3','System Volume Information/x.mp3','.cache/x.mp3',
+                     'Radio/x.mp3','._Song.mp3','...And Justice/One.mp3','...Baby.mp3'):
+            path = self.root/name
+            path.parent.mkdir(exist_ok=True)
+            path.touch()
+        self.assertEqual([p.name for p in discover(self.root)],['One.mp3','...Baby.mp3'])
+
+    def test_abandoned_batch_does_not_run_the_queue(self):
+        calls = []
+        def slow(path,**options):
+            calls.append(path)
+            time.sleep(.02)
+            return dict(status='ok')
+        with patch('radio.batch.process',slow):
+            results = run([Path(str(i)) for i in range(30)],jobs=2)
+            next(results)
+            results.close()
+        self.assertLess(len(calls),10)
+
+    def test_cli_rejects_bad_arguments(self):
+        for args in (['process',str(self.root/'gone')],['analyze',str(self.root),'--target','20'],
+                     ['analyze',str(self.root),'--report',str(self.root/'gone'/'r.json')]):
+            with self.subTest(args=args), patch('sys.argv',['radio',*args]), \
+                    patch('sys.stderr'), self.assertRaises(SystemExit) as stop:
+                cli()
+            self.assertEqual(stop.exception.code,2)
 
     def test_remix_in_filename(self):
         path = self.create('mp3','Тест - Мелодия (Alex Extended Remix)')

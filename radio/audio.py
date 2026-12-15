@@ -32,9 +32,14 @@ def ffmpeg(*args):
 
 
 def read_source(path):
-    raw, log = ffmpeg('-xerror','-threads',1,'-i',path,'-map','0:a:0',
-                    '-t',MAX_SECONDS+1,'-af','ebur128=peak=sample:framelog=verbose',
-                    '-ac',1,'-ar',RATE,'-f','f32le','-')
+    try:
+        raw, log = ffmpeg('-xerror','-threads',1,'-i',path,'-map','0:a:0',
+                        '-t',MAX_SECONDS+1,'-af','ebur128=peak=sample:framelog=verbose',
+                        '-ac',1,'-ar',RATE,'-f','f32le','-')
+    except ValueError as exc:
+        reason = re.sub(r'^\[[^\]]*\]\s*','',str(exc).splitlines()[-1])
+        raise ValueError('Не удалось прочитать аудио. Файл повреждён или формат '
+                         f'не поддерживается. FFmpeg: {reason}') from exc
     samples = np.frombuffer(raw, '<f4')
     if len(samples) > MAX_SECONDS * RATE:
         raise ValueError("Запись длиннее часа. Разделите сет на отдельные треки")
@@ -60,6 +65,8 @@ _SHOW_PREFIX = re.compile(
 
 def track_identity(stem, tags):
     """Prefer ID3 credits. A show's cue is a text label, never an audio cut."""
+    # "01 - Artist - Title" carries a track number, "99 - Title" an artist.
+    stem = re.sub(r'^\d{1,2}\s+[-–—]\s+(?=.+?\s[-–—]\s)','',stem)
     parts = re.split(r'\s+[-–—]\s+',stem,maxsplit=1)
     if len(parts)==2:
         parts[0] = _SHOW_PREFIX.sub('',parts[0],count=1).strip()
@@ -114,6 +121,16 @@ def clean_title(title):
     return ' '.join(text.split()).strip(' -–—') or title.strip()
 
 
+def text_values(value):
+    """Flatten ID3 frames, Vorbis/MP4 lists and NUL-separated APE fields."""
+    if value is None:
+        return []
+    items = getattr(value,'text',value)
+    items = items if isinstance(items,list) else [items]
+    parts = (' '.join(part.split()) for item in items for part in str(item).split('\0'))
+    return list(dict.fromkeys(filter(None,parts)))
+
+
 def metadata(path):
     tags = {}
     picture = None
@@ -131,9 +148,10 @@ def metadata(path):
                     value = data.get(key)
                 except ValueError:
                     continue
-                if value:
-                    value = value[0] if isinstance(value, list) else value
-                    tags[name] = ' '.join(str(value).split())
+                values = text_values(value)
+                if values:
+                    credits = name in ('artist','albumartist','composer','genre')
+                    tags[name] = ', '.join(values) if credits else values[0]
                     break
         if isinstance(data, id3.ID3):
             covers = data.getall('APIC')
@@ -147,6 +165,8 @@ def metadata(path):
     if not tags.get('title') and path.suffix.lower() in {'.wav','.wave','.aif','.aiff','.aac'}:
         raw,_ = ffmpeg('-v','error','-i',path,'-f','ffmetadata','-')
         for line in raw.decode('utf-8','replace').splitlines():
+            if line.startswith('['):
+                break  # Chapters and streams have titles of their own.
             field,_,value = line.partition('=')
             if field.lower() in ('artist','title','album','genre','date') and value.strip():
                 tags[field.lower()] = re.sub(r'\\([\\=;#])',r'\1',value.strip())
@@ -172,6 +192,7 @@ def tag(path, tags, picture):
     if picture and picture.startswith((b'\xff\xd8', b'\x89PNG')):
         mime = 'image/jpeg' if picture.startswith(b'\xff') else 'image/png'
         data.add(id3.APIC(encoding=0,mime=mime,type=3,desc='Cover',data=picture))
+    data.update_to_v23()  # Splits TDRC into the year and date frames of v2.3.
     data.save(path, v2_version=3)
 
 

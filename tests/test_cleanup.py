@@ -1,3 +1,5 @@
+import io
+import os
 import tempfile
 import unittest
 import wave
@@ -30,6 +32,8 @@ class Titles(unittest.TestCase):
         self.assertEqual(filename(dict(title='???')),'Track')
         self.assertEqual(track_identity('show',dict(title='00:21 Band - Track|| X ||123')),
                          dict(artist='Band',title='Track'))
+        self.assertEqual(track_identity('01 - Band - Tune',{}),dict(artist='Band',title='Tune'))
+        self.assertEqual(track_identity('99 - Tune',{}),dict(artist='99',title='Tune'))
         self.assertEqual(track_identity('Band - 12:45 Tomorrow',{})['title'],'12:45 Tomorrow')
         self.assertEqual(track_identity('Band - Text || Part II',{})['title'],'Text || Part II')
 
@@ -83,6 +87,45 @@ class Updates(unittest.TestCase):
             update.swap(self.fixture(root))
             self.assertEqual((root/update.GUI).read_text(),'new')
             self.assertEqual((root/'user.txt').read_text(),'kept')
+
+    def test_prune_keeps_recent_copies(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            old,recent,keep=(root/('.trv-update-'+x) for x in ('old','recent','keep'))
+            for folder in (old,recent,keep,root/'music'):
+                folder.mkdir()
+            for folder in (old,keep,root/'music'):
+                os.utime(folder,(1,1))
+            update.prune(root,keep)
+            self.assertFalse(old.exists())
+            self.assertTrue(recent.exists() and keep.exists() and (root/'music').exists())
+
+    def test_reopen_after_failed_swap(self):
+        with tempfile.TemporaryDirectory() as temp:
+            stage=Path(temp).resolve()/'.trv-update-test'
+            (stage/'previous').mkdir(parents=True)
+            with patch.object(update.sys,'frozen',True,create=True), \
+                    patch.object(update.sys,'executable',str(stage/'previous'/update.CLI)), \
+                    patch.object(update.time,'sleep'), \
+                    patch.object(update,'swap',side_effect=PermissionError), \
+                    patch.object(update.subprocess,'Popen') as start:
+                with self.assertRaises(PermissionError):
+                    update.finish(True)
+                self.assertEqual(start.call_args.kwargs['env']['TRV_SKIP_UPDATE'],'1')
+                start.reset_mock()
+                with self.assertRaises(PermissionError):
+                    update.finish(False)
+                start.assert_not_called()
+
+    def test_cancelled_download_leaves_nothing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            with patch.object(update.sys,'frozen',True,create=True), \
+                    patch.object(update.sys,'executable',str(root/update.GUI)), \
+                    patch.object(update,'urlopen',return_value=io.BytesIO(b'x'*10)), \
+                    self.assertRaisesRegex(ValueError,'остановлена'):
+                update.prepare(dict(tag_name='v9.0.0',sha256='0'*64),lambda:True)
+            self.assertEqual(list(root.iterdir()),[])
 
     def test_restore_when_busy(self):
         with tempfile.TemporaryDirectory() as temp:

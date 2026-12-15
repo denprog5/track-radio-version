@@ -28,6 +28,11 @@ class Editing(unittest.TestCase):
         self.assertEqual(source_to_output(source,65),45)
         self.assertIsNone(source_to_output(source,95))
         self.assertEqual(source,[[20,90]])
+        # Binary fractions used to make some shortest ranges fail validation.
+        for i in range(2000):
+            end = round(7+i*.0371,4)
+            (a,b), = moved([[0,end]],(0,0),999,500)
+            self.assertAlmostEqual(b-a,.5,places=4)
         report = dict(duration=300,structure=[dict(kind='breakdown',start=100,end=180)],
                       sections=[dict(start=110,end=130)])
         self.assertEqual(points(report,0),[0,100,180,300])
@@ -199,6 +204,72 @@ class Editing(unittest.TestCase):
         self.assertFalse(w.apply.isEnabled())
         w.all_tracks.click()
         self.assertTrue(w.go.isEnabled())
+
+    def test_failed_search_keeps_the_queue(self):
+        self.track('Band - A.wav')
+        w = self.open()
+        w.edit([[2,7]])
+        before = w.rows[0]
+        cover = self.root/'cover.jpg'
+        cover.write_bytes(b'x')
+        with patch('radio.gui.run',side_effect=AssertionError('repeated analysis')):
+            w.load([cover])
+            self.wait(lambda:not w.tasks)
+        self.assertIs(w.rows[0],before)
+        self.assertEqual(w.draft().manual,[[2,7]])
+        self.assertFalse(w.busy)
+        # A cover next to the tracks is skipped without rejecting the drop.
+        w.load([cover,self.root/'Band - A.wav'])
+        self.wait(lambda:not w.tasks)
+        self.assertEqual([p.stem for p in w.paths],['Band - A'])
+
+    def test_failed_export_can_be_retried(self):
+        self.track('Band - A.wav')
+        w = self.open()
+        with patch('radio.batch.render',side_effect=OSError('disk full')):
+            w.apply.click()
+            self.wait(lambda:not w.tasks)
+        self.assertEqual(w.table.item(0,4).text(),'Ошибка')
+        self.assertIn('disk full',w.facts.text())
+        self.assertTrue(w.apply.isEnabled())
+        w.apply.click()
+        self.wait(lambda:not w.tasks)
+        self.assertNotIn('error',w.current())
+        self.assertTrue(Path(w.current()['output']).exists())
+
+    def test_stop_and_continue_analysis(self):
+        for name in 'ABCDEF':
+            self.track(f'Band - {name}.wav')
+        w = Window(self.settings)
+        self.addCleanup(w.close)
+        w.show()
+        def slow(path,**options):
+            time.sleep(.15)
+            return process(path,**options)
+        with patch('radio.batch.process',slow):
+            w.load([self.root])
+            self.wait(lambda:w.busy=='analyze')
+            w.halt.click()
+            self.wait(lambda:not w.tasks)
+        done = dict(w.rows)
+        self.assertLess(len(done),6)
+        self.assertEqual(w.halt.text(),'Продолжить анализ')
+        self.assertTrue(w.halt.isVisible())
+        w.halt.click()
+        self.wait(lambda:not w.tasks)
+        self.assertEqual(len(w.rows),6)
+        self.assertTrue(all(w.rows[i] is r for i,r in done.items()))
+        self.assertFalse(w.halt.isVisible())
+
+    def test_window_size_is_remembered(self):
+        w = Window(self.settings)
+        screen = w.screen().availableGeometry()
+        self.assertGreaterEqual(w.width(),min(1600,round(screen.width()*.88)))
+        w.resize(1100,700)
+        w.close()
+        w = Window(self.settings)
+        self.addCleanup(w.close)
+        self.assertEqual((w.width(),w.height()),(1100,700))
 
     def test_old_split_draft_falls_back_to_one_editable_range(self):
         path = self.track('Band - Old.wav')

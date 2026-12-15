@@ -290,6 +290,9 @@ def analyze(samples, target=210, trim_only=False):
         kept = sum(np.maximum(0,np.minimum(times[1:],b)-np.maximum(times[:-1],a))
                    for a,b in segments)
         choice['coverage'] = round(float(kept[core].sum()/np.diff(times)[core].sum()),3)
+    # Edge adjustments can turn neighbouring candidates into the same cut.
+    choices = [c for i,c in enumerate(choices)
+               if all(c['segments']!=other['segments'] for other in choices[:i])]
     wave = [int(100 * np.sqrt(part.mean()/peak)) for part in np.array_split(env, min(320, len(env)))]
     return dict(duration=round(seconds, 4), active_start=round(start,4), active_end=round(end,4),
                 trimmed_silence=dict(start=start,end=round(seconds-end,4)),
