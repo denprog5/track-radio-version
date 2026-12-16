@@ -13,13 +13,13 @@ from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QLabel, QPushButton, QHBoxLayout,
     QVBoxLayout, QFileDialog, QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
     QComboBox, QProgressBar, QMessageBox, QFrame, QCheckBox, QSizePolicy, QStyle,
-    QStyledItemDelegate)
+    QStyledItemDelegate, QDialog, QLineEdit, QListWidget, QListWidgetItem, QMenu)
 
 from . import VERSION
 from .audio import FORMATS, ffmpeg, fades, render
-from .batch import discover, run
+from .batch import discover, recategorize, run
 from .editing import Draft, points, moved, output_to_source, source_to_output
-from . import update
+from . import categories, update
 
 BASE = '#142426'
 SCREEN = '#0a1517'
@@ -52,16 +52,16 @@ QCheckBox::indicator:checked, QTableWidget::indicator:checked { background:%(MIN
     border-color:%(MINT)s; image:url(%(ASSETS)s/check.png); }
 QCheckBox::indicator:disabled, QTableWidget::indicator:disabled { border-color:#34504f; }
 QCheckBox::indicator:checked:disabled, QTableWidget::indicator:checked:disabled { background:#4d8b78; }
-QPushButton, QComboBox { background:%(RAISED)s; border:1px solid %(LINE)s; border-radius:6px;
+QPushButton, QComboBox { background:%(RAISED)s; border:1px solid transparent; border-radius:9px;
     padding:8px 14px; font-size:15px; min-height:20px; }
 QPushButton:hover, QComboBox:hover { background:#2c474a; }
 QPushButton:pressed { background:#19292c; }
 QPushButton:focus, QComboBox:focus { border-color:%(MINT)s; }
-QPushButton:disabled, QComboBox:disabled { background:transparent; color:#5f7874; border-color:#263c3d; }
+QPushButton:disabled, QComboBox:disabled { background:#172a2c; color:#5f7874; }
 QPushButton#flat { background:transparent; border-color:transparent; color:%(DIM)s; }
 QPushButton#flat:hover { color:%(TEXT)s; background:%(RAISED)s; }
 QPushButton#flat:focus { border-color:%(MINT)s; }
-QPushButton#flat:disabled { color:#4d6662; }
+QPushButton#flat:disabled { background:transparent; color:#4d6662; }
 QPushButton#primary { background:%(MINT)s; color:#07261b; border-color:%(MINT)s; font-weight:600;
     padding:9px 24px; }
 QPushButton#primary:hover { background:#a3f8d9; }
@@ -72,6 +72,19 @@ QComboBox::drop-down { border:none; width:28px; }
 QComboBox::down-arrow { image:url(%(ASSETS)s/down.png); width:12px; height:12px; }
 QComboBox QAbstractItemView { background:%(RAISED)s; border:1px solid %(LINE)s; outline:none;
     selection-background-color:#3a5f5c; }
+QMenu { background:%(RAISED)s; border:1px solid %(LINE)s; padding:5px; }
+QMenu::item { padding:7px 26px 7px 8px; border-radius:6px; }
+QMenu::item:selected { background:#3a5f5c; }
+QMenu::icon { padding-left:8px; }
+QMenu::separator { height:1px; background:%(LINE)s; margin:5px 8px; }
+QLineEdit, QListWidget { background:%(SCREEN)s; border:1px solid %(LINE)s; border-radius:9px; outline:none;
+    selection-background-color:#3a5f5c; }
+QLineEdit { padding:8px 10px; min-height:20px; }
+QLineEdit:focus, QListWidget:focus { border-color:%(MINT)s; }
+QListWidget { padding:4px; }
+QListWidget::item { padding:0 8px; border-radius:4px; }
+QListWidget::item:selected { background:%(RAISED)s; color:%(TEXT)s; }
+QListWidget QLineEdit { padding:0 6px; min-height:0; border-radius:4px; }
 QTableWidget { background:%(BASE)s; border:none; outline:none; selection-background-color:%(RAISED)s; }
 QTableWidget::item { padding:0 12px; border:none; }
 QHeaderView, QHeaderView::section { background:%(BASE)s; }
@@ -83,7 +96,7 @@ QScrollBar::add-line, QScrollBar::sub-line { height:0; }
 QProgressBar { background:%(LINE)s; border:none; }
 QProgressBar::chunk { background:%(MINT)s; }
 QToolTip { color:%(TEXT)s; background:%(RAISED)s; border:1px solid %(LINE)s; padding:4px; }
-QMessageBox, QMessageBox QLabel { color:%(TEXT)s; background:%(BASE)s; }
+QDialog, QMessageBox, QMessageBox QLabel { color:%(TEXT)s; background:%(BASE)s; }
 """
 ROLES = {'main':('Основа','#8fb5aa'), 'intro':('Вступление','#7f9fb5'),
          'outro':('Финал','#7f9fb5'), 'drum_intro':('Отбивка','#e3b07a'),
@@ -161,10 +174,17 @@ def glyph(kind, size, color, ratio=1):
     elif kind=='pause':
         p.drawRect(QRectF(3,2,3.6,12))
         p.drawRect(QRectF(9.4,2,3.6,12))
+    elif kind=='dot':
+        p.drawEllipse(QPointF(8,8),4,4)
     else:
-        line = dict(check=[(3.5,8.5),(6.7,11.5),(12.5,4.8)],down=[(3,5.5),(8,10.5),(13,5.5)])[kind]
+        line = dict(undo=[(6.5,2.5),(3,6),(6.5,9.5)],folder=[(1.5,13),(1.5,3),(6,3),(7.7,5),(14.5,5),(14.5,13),(1.5,13)],
+                    check=[(3.5,8.5),(6.7,11.5),(12.5,4.8)],down=[(3,5.5),(8,10.5),(13,5.5)])[kind]
         p.setBrush(Qt.NoBrush)
         p.setPen(QPen(QColor(color),2,Qt.SolidLine,Qt.RoundCap,Qt.RoundJoin))
+        if kind=='undo':
+            p.drawPolyline(QPolygonF([QPointF(3,6),QPointF(10,6)]))
+            p.drawArc(QRectF(6.5,6,7,7),-90*16,180*16)
+            p.drawLine(QPointF(10,13),QPointF(7,13))
         p.drawPolyline(QPolygonF([QPointF(*xy) for xy in line]))
     p.end()
     return pix
@@ -174,6 +194,14 @@ def icon(kind, color=TEXT):
     result = QIcon(glyph(kind,16,color))
     for ratio in (1.5,2,3):
         result.addPixmap(glyph(kind,16,color,ratio))
+    result.addPixmap(glyph(kind,16,'#4d6662',3),QIcon.Disabled)
+    return result
+
+
+def plain(pix):
+    """An icon that keeps its colours in a selected row."""
+    result = QIcon(pix)
+    result.addPixmap(pix,QIcon.Selected)
     return result
 
 
@@ -351,14 +379,184 @@ class Wave(QWidget):
             self.update()
 
 
+def dots(keys):
+    """A colour for each category in the order of the list, and a dim one for Radio itself."""
+    return {key:plain(glyph('dot',16,COLORS[i%len(COLORS)],3)) for i,key in enumerate(keys)} | \
+        {'':plain(glyph('dot',16,'#47645f',3))}
+
+
+CATEGORY = 5  # The table column.
+COLORS = ('#74a9ff','#ff9fcf','#c9e36f','#62d5ea','#ffb07a','#d7a6ff')  # Categories in their order.
+
+
 class StatusColor(QStyledItemDelegate):
     """Keep the colour of a status readable in the selected row too."""
+    def __init__(self,parent):
+        super().__init__(parent)
+        self.arrow = icon('down',DIM)
+
     def initStyleOption(self,option,index):
         super().initStyleOption(option,index)
         brush = index.data(Qt.ForegroundRole)
         if brush:
             option.palette.setBrush(QPalette.HighlightedText,brush)
         option.state &= ~QStyle.State_HasFocus
+        if index.column()==CATEGORY:
+            option.text = option.fontMetrics.elidedText(option.text,Qt.ElideRight,option.rect.width()-76)
+
+    def paint(self,p,option,index):
+        super().paint(p,option,index)
+        if index.column()==CATEGORY:
+            area = option.rect
+            self.arrow.paint(p,area.right()-27,area.center().y()-7,16,16)
+
+
+class Choices(QMenu):
+    """The numbers shown next to the items work while the menu is open too."""
+    def keyPressEvent(self,event):
+        digit = event.text()
+        found = [a for a in self.actions() if digit.isdecimal() and a.text().endswith('\t'+digit)]
+        if found:
+            self.close()
+            found[0].trigger()
+        else:
+            super().keyPressEvent(event)
+
+
+class Tracks(QTableWidget):
+    """Opening the category of a selected row keeps the whole selection."""
+    picked = Signal(int)
+    def __init__(self,*size):
+        super().__init__(*size)
+        self.setMouseTracking(True)
+
+    def mousePressEvent(self,event):
+        index = self.indexAt(event.position().toPoint())
+        if index.column()!=CATEGORY or event.button()!=Qt.LeftButton or event.modifiers():
+            super().mousePressEvent(event)
+            return
+        if not self.selectionModel().isSelected(index):
+            self.selectRow(index.row())
+        self.picked.emit(index.row())
+
+    def mouseMoveEvent(self,event):
+        over = self.indexAt(event.position().toPoint()).column()==CATEGORY
+        self.viewport().setCursor(Qt.PointingHandCursor if over else Qt.ArrowCursor)
+        super().mouseMoveEvent(event)
+
+
+class CategoryDialog(QDialog):
+    """Edit the list of folders inside Radio. Nothing changes until it is accepted."""
+    def __init__(self,names,parent=None):
+        super().__init__(parent)
+        self.setWindowTitle('Категории')
+        self.setMinimumSize(460,420)
+        self.added = []
+        self.refused = False
+        box = QVBoxLayout(self)
+        box.setContentsMargins(22,20,22,18)
+        box.setSpacing(12)
+        box.addWidget(label('Каждая категория — папка внутри Radio'))
+        line = QHBoxLayout()
+        self.name = QLineEdit()
+        self.name.setPlaceholderText('Новая категория')
+        self.name.returnPressed.connect(self.add)
+        self.name.textEdited.connect(lambda:self.note.setText(''))
+        line.addWidget(self.name,1)
+        self.plus = button('Добавить',self.add)
+        line.addWidget(self.plus)
+        box.addLayout(line)
+        self.note = label('')
+        self.note.setWordWrap(True)
+        self.note.setStyleSheet('color: '+RED)
+        self.list = QListWidget()
+        self.list.setEditTriggers(QAbstractItemView.DoubleClicked|QAbstractItemView.EditKeyPressed)
+        for key,name in names.items():
+            self.append(key,name)
+        self.paint_dots()
+        self.list.itemChanged.connect(self.renamed)
+        self.list.currentRowChanged.connect(self.selected)
+        box.addWidget(self.list,1)
+        box.addWidget(self.note)
+        foot = QHBoxLayout()
+        self.rename = button('Переименовать',lambda:self.list.editItem(self.list.currentItem()),'flat')
+        self.delete = button('Удалить',self.remove,'flat')
+        self.delete.setToolTip('Треки вернутся в Radio')
+        self.done_button = button('Готово',self.accept,'primary')
+        self.cancel = button('Отмена',self.reject)
+        for widget in (self.rename,self.delete):
+            foot.addWidget(widget)
+        foot.addStretch()
+        for widget in (self.cancel,self.done_button):
+            foot.addWidget(widget)
+        box.addLayout(foot)
+        for widget in (self.plus,self.rename,self.delete,self.cancel,self.done_button):
+            widget.setAutoDefault(False)  # Enter belongs to the name being typed.
+        self.selected(-1)
+        self.name.setFocus()
+
+    def names(self):
+        items = [self.list.item(i) for i in range(self.list.count())]
+        return {item.data(Qt.UserRole)[0]:item.text() for item in items}
+
+    def paint_dots(self):
+        marks = dots(self.names())
+        self.list.blockSignals(True)
+        for i,key in enumerate(self.names()):
+            self.list.item(i).setIcon(marks[key])
+        self.list.blockSignals(False)
+
+    def append(self,key,name):
+        item = QListWidgetItem(name)
+        item.setFlags(item.flags()|Qt.ItemIsEditable)
+        item.setData(Qt.UserRole,(key,name))
+        item.setSizeHint(QSize(0,34))
+        self.list.addItem(item)
+        return item
+
+    def selected(self,row):
+        for widget in (self.rename,self.delete):
+            widget.setEnabled(row>=0)
+
+    def add(self):
+        name = self.name.text().strip()
+        error = categories.problem(name,self.names().values())
+        self.note.setText(error or '')
+        if error:
+            self.name.setFocus()
+            return False
+        key = categories.new_id()
+        self.added.append(key)
+        self.list.setCurrentItem(self.append(key,name))
+        self.paint_dots()
+        self.name.clear()
+        return True
+
+    def renamed(self,item):
+        key,before = item.data(Qt.UserRole)
+        name = item.text().strip()
+        others = [x for k,x in self.names().items() if k!=key]
+        error = categories.problem(name,others)
+        self.refused = bool(error)
+        self.note.setText(error or '')
+        self.list.blockSignals(True)
+        item.setText(before if error else name)
+        item.setData(Qt.UserRole,(key,item.text()))
+        self.list.blockSignals(False)
+
+    def remove(self):
+        self.list.takeItem(self.list.currentRow())
+        self.paint_dots()
+        self.note.setText('')
+
+    def accept(self):
+        # Show a rejected name instead of closing over it.
+        if self.refused:
+            self.refused = False
+            return
+        if self.name.text().strip() and not self.add():
+            return
+        super().accept()
 
 
 def demo():
@@ -403,6 +601,7 @@ class Window(QMainWindow):
         self.index = {}
         self.pending = set()
         self.settings = settings or QSettings('TrackRadioVersion','Editor')
+        self.categories = categories.load(self.settings)
         self.drafts = {}
         self.tasks = set()
         self.stop = threading.Event()
@@ -446,9 +645,11 @@ class Window(QMainWindow):
         top.addStretch()
         self.home_button = button('Стартовая папка',self.choose_home,'flat')
         self.home_button.setToolTip(self.home_folder())
+        self.sort_button = button('Категории',self.edit_categories,'flat')
+        self.sort_button.setToolTip('Папки внутри Radio, по которым раскладываются треки')
         self.open_file = button('Открыть файлы',self.pick_files)
         self.open_dir = button('Открыть папку',self.pick_folder)
-        for widget in (self.home_button,self.open_file,self.open_dir):
+        for widget in (self.sort_button,self.home_button,self.open_file,self.open_dir):
             top.addWidget(widget)
         body.addLayout(top)
 
@@ -525,13 +726,18 @@ class Window(QMainWindow):
         self.snap.setToolTip('К границам квадратов с запасом на фейд. Alt временно отключает')
         self.wave.snap = self.snap.isChecked()
         self.snap.toggled.connect(self.set_snap)
-        self.undo = button('Отменить',self.revert,'flat')
+        self.undo = button('',self.revert,'flat')
+        self.undo.setIcon(icon('undo',DIM))
+        self.undo.setAccessibleName('Отменить')
         self.undo.setToolTip('Отменить последнюю правку (Ctrl+Z)')
         self.reset = button('Авто',lambda:self.edit(None),'flat')
         self.reset.setToolTip('Вернуть автоматический монтаж этого трека')
         self.apply = button('Сделать трек',lambda:self.start_batch(True))
         self.apply.setToolTip('Сохранить только этот трек')
-        self.folder = button('Показать файл',self.open_result)
+        self.folder = button('',self.open_result)
+        self.folder.setIcon(icon('folder'))
+        self.folder.setAccessibleName('Показать файл')
+        self.folder.setToolTip('Показать готовый файл в Проводнике')
         for widget in (self.play,self.clock,self.preview):
             actions.addWidget(widget)
         actions.addStretch()
@@ -584,15 +790,15 @@ class Window(QMainWindow):
         self.go = button('Сделать радио',lambda:self.start_batch(),'primary')
         controls.addWidget(self.go)
         shelf.addLayout(controls)
-        self.table = QTableWidget(0,5)
-        self.table.setHorizontalHeaderLabels(['Трек','BPM','Исходник','Радио','Статус'])
+        self.table = Tracks(0,6)
+        self.table.setHorizontalHeaderLabels(['Трек','BPM','Исходник','Радио','Статус','Категория'])
         header = self.table.horizontalHeader()
         header.setHighlightSections(False)
         header.setSectionResizeMode(0,QHeaderView.Stretch)
-        for column,width in ((1,90),(2,110),(3,110),(4,170)):
+        for column,width in ((1,90),(2,110),(3,110),(4,150),(CATEGORY,180)):
             header.setSectionResizeMode(column,QHeaderView.Fixed)
             self.table.setColumnWidth(column,width)
-        for column in range(5):
+        for column in range(6):
             self.table.horizontalHeaderItem(column).setTextAlignment(
                 Qt.AlignVCenter|(Qt.AlignRight if 0<column<4 else Qt.AlignLeft))
         self.table.verticalHeader().hide()
@@ -602,10 +808,12 @@ class Window(QMainWindow):
         self.table.setItemDelegate(StatusColor(self.table))
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.table.setShowGrid(False)
-        self.table.itemSelectionChanged.connect(self.detail)
+        self.table.setWordWrap(False)
+        self.table.currentCellChanged.connect(lambda row,_,old,__:row!=old and self.detail())
         self.table.itemChanged.connect(self.track_checked)
+        self.table.picked.connect(self.pick_category)
         shelf.addWidget(self.table,1)
         self.library.hide()
         body.addWidget(self.library,6)
@@ -627,6 +835,7 @@ class Window(QMainWindow):
         self.player.errorOccurred.connect(self.media_error)
         self.shortcuts = []
         for key,fn in [('Space',self.toggle),('Ctrl+Z',self.revert),('Del',self.remove_track),
+                       *((str(n),lambda n=n:self.digit(n)) for n in range(10)),
                        ('I',lambda:self.at_cursor(0)),('O',lambda:self.at_cursor(1)),
                        ('Left',lambda:self.seek(self.cursor_seconds-.1)),
                        ('Right',lambda:self.seek(self.cursor_seconds+.1))]:
@@ -773,7 +982,7 @@ class Window(QMainWindow):
         self.table.setRowCount(0)
         self.table.setRowCount(len(paths))
         for i,p in enumerate(paths):
-            for j,text in enumerate((p.stem,'—','—','—','В очереди')):
+            for j,text in enumerate((p.stem,'—','—','—','В очереди','')):
                 item = QTableWidgetItem(text)
                 item.setToolTip(str(p))
                 if j==0:
@@ -782,39 +991,142 @@ class Window(QMainWindow):
                 elif j<4:
                     item.setTextAlignment(Qt.AlignRight|Qt.AlignVCenter)
                 self.table.setItem(i,j,item)
+        self.show_categories()
         self.update_selection()
         self.empty.setVisible(not paths)
         self.card.setVisible(bool(paths))
         self.library.setVisible(bool(paths))
         self.progress.setValue(0)
 
-    def remove_track(self):
-        """Take the selected track off the list. Its file and saved edits stay."""
-        row = self.table.currentRow()
-        if row<0 or self.busy in ('export','search'):
+    def category(self,path):
+        """The folder inside Radio, empty for Radio itself."""
+        return self.categories.get(categories.assigned(self.settings,path,self.categories),'')
+
+    def show_categories(self):
+        self.settle()
+        marks = dots(self.categories)
+        for i,path in enumerate(self.paths):
+            key = categories.assigned(self.settings,path,self.categories)
+            name = self.categories.get(key,'')
+            item = self.table.item(i,CATEGORY)
+            item.setText(name or 'Radio')
+            item.setIcon(marks[key])
+            item.setForeground(QColor(TEXT if name else DIM))
+            item.setToolTip(str(Path('Radio',name)))
+            if i in self.rows:
+                self.refresh_row(i)
+        self.update_single()
+
+    def settle(self):
+        """Move the tracks exported in this window after their category."""
+        if self.busy=='export':
             return
-        path = self.paths[row]
-        if self.busy=='analyze' and path in self.pending:
+        for i,r in self.rows.items():
+            if 'output' not in r or r['category']==self.category(self.paths[i]):
+                continue
+            if self.player.source()==QUrl.fromLocalFile(r['output']):
+                self.stop_sound()
+            try:
+                self.rows[i] = recategorize(r,self.category(self.paths[i]))
+            except (OSError,ValueError) as exc:
+                self.status.setText(f'Не удалось перенести файл: {exc}')
+
+    def edit_categories(self):
+        """Return the ids of new categories."""
+        self.categories = categories.load(self.settings)  # Another window may have changed them.
+        dialog = CategoryDialog(self.categories,self)
+        if not dialog.exec():
+            return []
+        self.categories = dialog.names()
+        categories.save(self.settings,self.categories)
+        self.show_categories()
+        return [key for key in dialog.added if key in self.categories]
+
+    def chosen(self):
+        """The paths of the selected rows."""
+        rows = {x.row() for x in self.table.selectionModel().selectedRows()} or {self.table.currentRow()}
+        return [self.paths[i] for i in sorted(rows) if i>=0]
+
+    def category_menu(self):
+        menu = Choices(self)
+        marks = dots(self.categories)
+        paths = self.chosen()
+        current = {categories.assigned(self.settings,p,self.categories) for p in paths}
+        for n,(key,name) in enumerate([('','Radio'),*self.categories.items()]):
+            action = menu.addAction(name.replace('&','&&')+(f'\t{n}' if n<10 else ''))
+            action.setIcon(marks[key])
+            font = action.font()
+            font.setBold(current=={key})
+            action.setFont(font)
+            action.triggered.connect(lambda _,key=key:self.set_category(paths,key))
+        menu.addSeparator()
+        menu.addAction('Новая категория…').triggered.connect(lambda:self.new_category(paths))
+        return menu
+
+    def pick_category(self,row):
+        if self.busy in ('export','search'):
+            return
+        cell = self.table.visualItemRect(self.table.item(row,CATEGORY))
+        menu = self.category_menu()
+        menu.setMinimumWidth(cell.width())
+        menu.exec(self.table.viewport().mapToGlobal(cell.bottomLeft()))
+        menu.deleteLater()
+
+    def digit(self,n):
+        """The number shown in the menu sorts the selected tracks without opening it."""
+        keys = ['',*self.categories]
+        if self.paths and n<len(keys) and self.busy not in ('export','search'):
+            self.set_category(self.chosen(),keys[n])
+
+    def new_category(self,paths):
+        added = self.edit_categories()
+        if added:
+            self.set_category(paths,added[-1])
+
+    def set_category(self,paths,key):
+        for path in paths:
+            categories.assign(self.settings,path,key)
+        self.settings.sync()
+        self.show_categories()
+
+    def saved(self,i):
+        """The exported file has the current borders and lies in the current folder."""
+        r = self.rows[i]
+        return self.exported(i) and r['category']==self.category(self.paths[i])
+
+    def exported(self,i):
+        r = self.rows[i]
+        return 'output' in r and self.drafts[i].spans(r)==r['segments']
+
+    def remove_track(self):
+        """Take the selected tracks off the list. Their files and saved edits stay."""
+        gone = self.chosen()
+        if not gone or self.busy in ('export','search'):
+            return
+        rows = sorted(self.index[p] for p in gone)
+        for path in self.pending.intersection(gone) if self.busy=='analyze' else ():
             self.pending.discard(path)
             self.progress.setMaximum(max(1,self.progress.maximum()-1))  # Zero means an endless bar.
-        self.paths = self.paths[:row]+self.paths[row+1:]
+        before,gone_set = self.paths,set(gone)
+        self.paths = [p for p in before if p not in gone_set]
         self.index = {p:i for i,p in enumerate(self.paths)}
-        def shift(i):
-            return i-(i>row)
-        self.included = {shift(i) for i in self.included if i!=row}
+        place = {i:self.index[p] for i,p in enumerate(before) if p in self.index}
+        self.included = {place[i] for i in self.included if i in place}
         for name in ('rows','drafts','completed'):
-            setattr(self,name,{shift(i):v for i,v in getattr(self,name).items() if i!=row})
+            setattr(self,name,{place[i]:v for i,v in getattr(self,name).items() if i in place})
         # The selection must not be read before the tracks match the rows again.
         self.table.blockSignals(True)
-        self.table.removeRow(row)
-        self.table.selectRow(min(row,len(self.paths)-1))
+        for row in reversed(rows):
+            self.table.removeRow(row)
+        self.table.selectRow(min(rows[0],len(self.paths)-1))
         self.table.blockSignals(False)
         self.detail()
         self.update_selection()
         if not self.busy:
             self.lock(False)
         if self.paths:
-            self.status.setText(f'Убран из списка: {path.stem}')
+            self.status.setText(f'Убран из списка: {gone[0].stem}' if len(gone)==1 else
+                                f'Убрано из списка: {len(gone)}')
             return
         self.stop.set()
         self.empty.show()
@@ -865,8 +1177,7 @@ class Window(QMainWindow):
         self.variant.setVisible(ready)
         self.folder.setVisible('output' in r)
         enabled = ready and not self.busy and self.table.currentRow() in self.included
-        saved = enabled and 'output' in r and self.draft().spans(r)==r['segments']
-        self.apply.setEnabled(bool(enabled and not saved))
+        self.apply.setEnabled(bool(enabled and not self.saved(self.table.currentRow())))
 
     def lock(self, mode):
         if (self.busy=='export') != (mode=='export'):
@@ -879,6 +1190,7 @@ class Window(QMainWindow):
         for widget in (self.open_file,self.open_dir,self.home_button,self.trim):
             widget.setEnabled(not mode)
         self.all_tracks.setEnabled(mode not in ('export','search'))
+        self.sort_button.setEnabled(mode not in ('export','search'))
         self.target.setEnabled(not mode and not self.trim.isChecked())
         self.go.setEnabled(bool(self.included) and mode!='search')
         self.go.setText('Остановить' if mode=='export' else 'Сделать радио')
@@ -956,7 +1268,8 @@ class Window(QMainWindow):
         if not preview:
             for path in paths:
                 i = self.index[path]
-                overrides[path] = dict(segments=None if trim_only else self.drafts[i].manual,prepared=self.rows[i])
+                overrides[path] = dict(segments=None if trim_only else self.drafts[i].manual,
+                                       prepared=self.rows[i],category=self.category(path))
         def done():
             if preview:
                 self.mark_pending('Не размечен')
@@ -973,7 +1286,8 @@ class Window(QMainWindow):
                 self.detail()
             elif self.wave.drag is None:
                 self.draw_variant()
-            self.status.setText(f'{title}, {check}: {review}, ошибок: {errors}')
+            notes = [title,f'{check}: {review}' if review else '',f'ошибок: {errors}' if errors else '']
+            self.status.setText(', '.join(filter(None,notes)))
             if preview and self.queued and not self.stop.is_set() and not self.closing:
                 self.queued = False
                 self.start_batch()
@@ -1015,11 +1329,12 @@ class Window(QMainWindow):
                 self.table.item(i,column).setText('—')
         else:
             spans = self.drafts[i].spans(r)
-            saved = 'output' in r and spans==r['segments']
             self.table.item(i,3).setText(stamp(sum(b-a for a,b in spans)))
             if 'error' in r:
                 status,color = 'Ошибка',RED
-            elif saved:
+            elif self.exported(i) and not self.saved(i):
+                status,color = 'Сменить папку',VIOLET
+            elif self.exported(i):
                 status,color = ('Прослушать',GOLD) if r['warnings'] else ('Готово',MINT)
             elif self.drafts[i].manual and not r['trim_only']:
                 status,color = 'Вручную',VIOLET
@@ -1029,7 +1344,8 @@ class Window(QMainWindow):
                 status,color = 'Размечено',DIM
         self.table.item(i,4).setText(status)
         self.table.item(i,4).setForeground(QColor(color))
-        self.table.item(i,4).setToolTip(r.get('error') or reasons(r) or r.get('output',r['source']))
+        hint = 'Файл не удалось перенести. «Сделать радио» повторит' if status=='Сменить папку' else ''
+        self.table.item(i,4).setToolTip(r.get('error') or hint or reasons(r) or r.get('output',r['source']))
 
     def current(self):
         return self.rows.get(self.table.currentRow(),{})

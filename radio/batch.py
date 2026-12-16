@@ -123,47 +123,122 @@ def save_report(report):
         tmp.unlink(missing_ok=True)
 
 
+def destinations(folder,tags,key):
+    base = filename(tags)
+    token = hashlib.sha256(json.dumps(key).encode()).hexdigest()[:10]
+    yield folder/(base+'.mp3')
+    yield folder/f'{base} [{token}].mp3'
+    for n in range(2, 10000):
+        yield folder/f'{base} [{token}-{n}].mp3'
+
+
+def claim(source,names):
+    """Move a file to the first free name without replacing anything."""
+    for dest in names:
+        if sidecar(dest).exists() or dest.exists():
+            continue
+        try:
+            if os.name == 'nt':
+                source.rename(dest)
+            else:
+                os.link(source, dest)
+                source.unlink()
+            return dest
+        except FileExistsError:
+            continue
+    raise ValueError('Не удалось подобрать свободное имя')
+
+
+def relocate(report,folder):
+    """Move a finished track together with its report."""
+    source = Path(report['output'])
+    folder.mkdir(parents=True,exist_ok=True)
+    dest = claim(source,destinations(folder,report['tags'],report['key']))
+    report = dict(report,output=str(dest))
+    try:
+        save_report(report)
+    except OSError:
+        dest.rename(source)
+        raise
+    sidecar(source).unlink(missing_ok=True)
+    return report
+
+
+def recategorize(report,category):
+    """Put a finished track into another category without another export."""
+    source = Path(report['output'])
+    if not source.is_file():
+        raise FileNotFoundError(source)
+    home = source.parent.parent if report['category'] else source.parent
+    folder = home/category if category else home
+    if os.path.normcase(folder)==os.path.normcase(source.parent):
+        report = dict(report,category=category)  # Only the case of a letter has changed.
+        save_report(report)
+        return report
+    report = relocate(dict(report,category=category),folder)
+    if source.parent!=home:
+        try:
+            source.parent.rmdir()  # Succeeds only for an empty folder.
+        except OSError:
+            pass
+    return report
+
+
 def process(path, output=None, target=210, choice=1, segments=None,
-            preview=False, force=False, prepared=None, use_edits=False,trim_only=False):
+            preview=False, force=False, prepared=None, use_edits=False,trim_only=False,category=None):
+    """A category is a folder inside the output one. None leaves earlier results where they are,
+    an empty string asks for the output folder itself."""
     started = perf_counter()
     path = Path(path).resolve(strict=True)
     if not 160 <= target <= 300 or not 1 <= choice <= 5:
         raise ValueError('Цель 160–300 секунд, вариант 1–5')
-    folder = Path(output).resolve() if output else path.parent/'Radio'
+    home = Path(output).resolve() if output else path.parent/'Radio'
     tags, picture, labels = metadata(path)
-    base = filename(tags)
     stat = path.stat()
     if use_edits and segments is None:
         from PySide6.QtCore import QSettings
+        from .categories import assigned, load
         from .editing import saved_edit
-        segments = saved_edit(QSettings('TrackRadioVersion','Editor'),
-                              [str(path),stat.st_size,stat.st_mtime_ns],float('inf'))
+        settings = QSettings('TrackRadioVersion','Editor')
+        segments = saved_edit(settings,[str(path),stat.st_size,stat.st_mtime_ns],float('inf'))
+        if category is None:
+            names = load(settings)
+            category = names.get(assigned(settings,path,names),'')
     if trim_only and (segments is not None or choice!=1 or use_edits):
         raise ValueError('В режиме удаления тишины нельзя задать другой монтаж')
+    if category:
+        from .categories import problem
+        if problem(category):
+            raise ValueError(problem(category))
+    folder = home/category if category else home
     if segments is not None:
         validate(segments,float('inf'))
     options = dict(target=target, choice=choice, manual=segments,trim_only=trim_only)
     key = [VERSION, str(path), stat.st_size, stat.st_mtime_ns, options]
     if prepared and prepared['key'][:4] != key[:4]:
         raise ValueError('Оригинал изменился. Откройте его заново')
-    token = hashlib.sha256(json.dumps(key).encode()).hexdigest()[:10]
-    def destinations():
-        yield folder/(base+'.mp3')
-        yield folder/f'{base} [{token}].mp3'
-        for n in range(2, 10000):
-            yield folder/f'{base} [{token}-{n}].mp3'
-    if not preview and not force:
-        for dest in destinations():
+    def ready(folder):
+        for dest in destinations(folder,tags,key):
             if not dest.exists() and not sidecar(dest).exists():
-                break
+                return None
             if dest.is_file() and sidecar(dest).is_file():
                 try:
                     old = json.loads(sidecar(dest).read_text('utf-8'))
-                    if (old['key'] == key and old['output'] == str(dest) and
+                    if (old['key'] == key and os.path.normcase(old['output']) == os.path.normcase(dest) and
                         hashlib.sha256(dest.read_bytes()).hexdigest() == old['qc']['sha256']):
-                        return dict(old, cached=True, elapsed=round(perf_counter()-started,3))
+                        return dict(old, output=str(dest), category=category or '')
                 except (ValueError, KeyError, TypeError):
                     pass
+    if not preview and not force:
+        old = ready(folder)
+        if not old and category is not None and home.is_dir():
+            # The category has changed since the export. The same result only needs another folder.
+            for other in [home,*(p for p in home.iterdir() if p.is_dir() and not os.path.isjunction(p))]:
+                if os.path.normcase(other)!=os.path.normcase(folder) and (old := ready(other)):
+                    old = relocate(old,folder)
+                    break
+        if old:
+            return dict(old, cached=True, elapsed=round(perf_counter()-started,3))
     if prepared and all(prepared['key'][-1][k]==options[k] for k in ('target','trim_only')):
         fields = ('duration','treatment','active_start','active_end','trimmed_silence','intro_end','decay_end','structure','bpm',
                   'beat_confidence','waveform','sections','alternatives','damaged_at')
@@ -193,7 +268,7 @@ def process(path, output=None, target=210, choice=1, segments=None,
     length = validate(segments, report['duration'])
     report['fades'] = fades(segments,report)
     report.update(key=key, source=str(path), tags=tags, segments=segments, coverage=coverage,
-                  manual=options['manual'] is not None,trim_only=trim_only,
+                  manual=options['manual'] is not None,trim_only=trim_only,category=category or '',
                   length=round(length,3), cached=False, version=VERSION,
                   audit=audit(report['sections'],segments))
     report['audit'].update(audit_structure(report['structure'],segments))
@@ -239,20 +314,7 @@ def process(path, output=None, target=210, choice=1, segments=None,
                     break
             if path.stat().st_mtime_ns != stat.st_mtime_ns:
                 raise ValueError('Источник изменился во время обработки')
-            for dest in destinations():
-                if sidecar(dest).exists() or dest.exists():
-                    continue
-                try:
-                    if os.name == 'nt':
-                        tmp.rename(dest)
-                    else:
-                        os.link(tmp, dest)
-                    break
-                except FileExistsError:
-                    continue
-            else:
-                raise ValueError('Не удалось подобрать свободное имя')
-            report['output'] = str(dest)
+            report['output'] = str(claim(tmp,destinations(folder,tags,key)))
         finally:
             tmp.unlink(missing_ok=True)
     report['warnings'] = warnings(report)

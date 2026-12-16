@@ -46,8 +46,8 @@ def source_to_output(segments, seconds):
     return seconds-a if a<=seconds<b else None
 
 
-def draft_key(path):
-    return 'cuts/'+hashlib.sha256(str(path).casefold().encode()).hexdigest()
+def draft_key(path,group='cuts'):
+    return group+'/'+hashlib.sha256(str(path).casefold().encode()).hexdigest()
 
 
 def saved_edit(settings,source,duration):
