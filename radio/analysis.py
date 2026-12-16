@@ -8,6 +8,8 @@ RATE = 8000
 FPS = 100
 HOP = RATE // FPS
 LEAD = 1.25  # The fade-in runs before the first phrase, so its downbeat sounds in full.
+DJ_PART = 14.  # Bare drums this long are there for mixing. A shorter opening is music.
+FINISHED = 215.  # An unlabelled track up to this length is a radio version already.
 TAIL = 1.  # The fade-out starts after the last phrase, on the downbeat that resolves it.
 
 
@@ -334,7 +336,21 @@ def audible_bounds(samples):
     return start,end,env
 
 
-def analyze(samples, target=210, trim_only=False):
+def approach(length, mixable, confidence, edition=None, rock=False):
+    """Decide how much a track needs before looking for cuts.
+
+    Returns whether to drop the parts made for mixing, the longest result to
+    leave alone and the seconds to add to the target of a real edit."""
+    # A live band or a song never keeps the grid as exactly as club music.
+    song = edition is None and not mixable and confidence < .76
+    if edition == 'radio' or rock or song:
+        return False,300.,60
+    if edition != 'extended' and (not mixable or length <= FINISHED):
+        return False,270.,30
+    return True,260.,0
+
+
+def analyze(samples, target=210, trim_only=False, edition=None, rock=False):
     seconds = len(samples) / RATE
     if seconds < 1:
         raise ValueError("Слишком короткий сигнал")
@@ -371,17 +387,16 @@ def analyze(samples, target=210, trim_only=False):
         if end-start > 300:
             raise ValueError('После удаления тишины остаётся больше 5 минут. Выберите обычный монтаж')
         choices = [dict(segments=[[start,end]],score=1.,coverage=1.)]
-    else:
-        choices = plan(times,q,target,structure,beat,strength,edges)
     drum_end = next((r['start'] for r in structure if r['kind']=='drum_outro'),end)
     core = core_mask(q)
     closes = edges[1] if edges else np.ones(len(times),dtype=bool)
-    for choice in ([] if trim_only else choices):
-        segments = choice['segments']
+
+    def trim(segments, strip=True):
+        """Drop the mixing parts and a long decay while 160 s of music remain."""
         spare = sum(b-a for a,b in segments)-160
         lull = any(r['kind'] in ('breakdown','transition') and abs(r['start']-intro) < beat
                    for r in structure)
-        if (0 < intro-segments[0][0] <= spare and intro < segments[0][1]-1
+        if (strip and 0 < intro-segments[0][0] <= spare and intro < segments[0][1]-1
                 and not lull and not in_breakdown(intro,structure)):
             spare -= intro-segments[0][0]
             segments[0][0] = intro
@@ -389,7 +404,7 @@ def analyze(samples, target=210, trim_only=False):
         # Stop at the earliest phrase line that keeps 160 s of the original.
         stops = times[(times >= drum_end-.01) & (times < segments[-1][1]-.1)
                       & (times >= segments[-1][1]-spare) & closes]
-        if len(stops):
+        if strip and len(stops):
             spare -= segments[-1][1]-stops[0]
             segments[-1][1] = round(float(stops[0]),4)
         if 0 < segments[-1][1]-tail <= spare and tail > segments[-1][0]+1:
@@ -397,17 +412,38 @@ def analyze(samples, target=210, trim_only=False):
         # Recompute after edge adjustments, including fractional phrase overlaps.
         kept = sum(np.maximum(0,np.minimum(times[1:],b)-np.maximum(times[:-1],a))
                    for a,b in segments)
-        choice['coverage'] = round(float(kept[core].sum()/np.diff(times)[core].sum()),3)
+        coverage = round(float(kept[core].sum()/np.diff(times)[core].sum()),3)
         a,b = segments[0]
         if a > start:
             segments[0][0] = round(max(start,a-LEAD),4)
         if b < tail:
             segments[0][1] = round(min(tail,b+TAIL),4)
+        return dict(segments=segments,coverage=coverage)
+
+    cut = 'trimmed'
+    if not trim_only:
+        head,foot = intro-start >= DJ_PART,end-drum_end >= DJ_PART
+        strip,limit,extra = approach(end-start,head or foot,confidence,edition,rock)
+        whole = dict(trim([[start,end]],strip),score=1.)
+        (a,b), = whole['segments']
+        bare = strip and (head and a==start or foot and b>=tail)
+        cuts = [dict(c,**trim(c['segments']))
+                for c in plan(times,q,min(300,target+extra),structure,beat,strength,edges)]
+        if b-a <= limit and not (bare and end-start > 240):
+            choices = [whole]+cuts[:4]
+        else:
+            cut = 'edit'
+            choices = cuts
+        # Offer the untouched track last, when it fits the limit of an edit.
+        if end-start <= 300:
+            choices = choices[:4]+[dict(trim([[start,end]],False),score=0.)]
+    (a,b), = choices[0]['segments']
+    treatment = cut if a > start or b < tail else 'whole'
     # Edge adjustments can turn neighbouring candidates into the same cut.
     choices = [c for i,c in enumerate(choices)
                if all(c['segments']!=other['segments'] for other in choices[:i])]
     wave = [int(100 * np.sqrt(part.mean()/peak)) for part in np.array_split(env, min(320, len(env)))]
-    return dict(duration=round(seconds, 4), active_start=round(start,4), active_end=round(end,4),
+    return dict(duration=round(seconds, 4), treatment=treatment, active_start=round(start,4), active_end=round(end,4),
                 trimmed_silence=dict(start=start,end=round(seconds-end,4)),
                 intro_end=round(intro,4), decay_end=round(tail,4), structure=structure,
                 bpm=bpm, beat_confidence=round(confidence, 3),

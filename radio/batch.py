@@ -67,7 +67,9 @@ def warnings(report):
         result.append('missed_highlights')
     if report['audit']['strongest_omitted']:
         result.append('strongest_omitted')
-    if report['audit']['weak_edges']:
+    # The quiet edges of an untouched track belong to the artist.
+    untouched = length > report['active_end']-report['active_start']-5.01
+    if report['audit']['weak_edges'] and not untouched:
         result.append('weak_edges')
     if report['audit']['clipped_drops']:
         result.append('clipped_drop')
@@ -128,7 +130,7 @@ def process(path, output=None, target=210, choice=1, segments=None,
     if not 160 <= target <= 300 or not 1 <= choice <= 5:
         raise ValueError('Цель 160–300 секунд, вариант 1–5')
     folder = Path(output).resolve() if output else path.parent/'Radio'
-    tags, picture = metadata(path)
+    tags, picture, labels = metadata(path)
     base = filename(tags)
     stat = path.stat()
     if use_edits and segments is None:
@@ -163,13 +165,13 @@ def process(path, output=None, target=210, choice=1, segments=None,
                 except (ValueError, KeyError, TypeError):
                     pass
     if prepared and all(prepared['key'][-1][k]==options[k] for k in ('target','trim_only')):
-        fields = ('duration','active_start','active_end','trimmed_silence','intro_end','decay_end','structure','bpm',
+        fields = ('duration','treatment','active_start','active_end','trimmed_silence','intro_end','decay_end','structure','bpm',
                   'beat_confidence','waveform','sections','alternatives','damaged_at')
         report = {k:prepared[k] for k in fields}
         gain = prepared['source_gain_db']
     else:
         samples, gain, damaged_at = read_source(path)
-        report = analyze(samples, target, trim_only=trim_only)
+        report = analyze(samples, target, trim_only=trim_only, **labels)
         del samples
         report['damaged_at'] = damaged_at
     report['source_gain_db'] = gain

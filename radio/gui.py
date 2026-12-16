@@ -97,6 +97,9 @@ REASONS = dict(damaged_source='Оригинал повреждён',edge_silence
                missing_artist='Нет исполнителя',silence='Есть пауза',peak_over_0='Пик выше 0 dBTP',low_level='Низкий уровень')
 
 
+TREATMENTS = dict(whole='Оставлен целиком',trimmed='Убрана только отбивка',edit='Сокращён')
+
+
 def reasons(report):
     return ', '.join(REASONS.get(x,x) for x in report.get('warnings',[]))
 
@@ -574,7 +577,7 @@ class Window(QMainWindow):
         for value in (180,200,210,220,240,270):
             self.target.addItem(stamp(value), value)
         self.target.setCurrentIndex(2)
-        self.target.setToolTip('Примерная длина радио-версии. Музыка важнее точного времени')
+        self.target.setToolTip('Примерная длина для треков, которым нужен монтаж. Готовые версии до 4:30 и песни до 5:00 остаются целиком')
         self.target.currentIndexChanged.connect(self.reanalyze)
         controls.addWidget(self.target)
         controls.addSpacing(8)
@@ -1071,7 +1074,8 @@ class Window(QMainWindow):
         for i,c in enumerate(r['alternatives']):
             variant = spans if i==0 and draft.manual is None else c['segments']
             length = sum(b-a for a,b in variant)
-            self.variant.addItem(f'Вариант {i+1}, {stamp(length)}')
+            whole = length > r['active_end']-r['active_start']-5.01
+            self.variant.addItem(f"{'Целиком' if whole else f'Вариант {i+1}'}, {stamp(length)}")
             if variant==spans and index==-1:
                 index = i
         if index==-1:
@@ -1085,6 +1089,8 @@ class Window(QMainWindow):
         # Warnings describe the analysed or exported cut, not a later manual edit.
         alerts = reasons(r) if spans==r['segments'] else ''
         facts = f"{r['bpm']:g} BPM, оригинал {stamp(r['duration'])}"
+        if spans==r['alternatives'][0]['segments']:
+            facts += '. '+TREATMENTS[r['treatment']]
         note,color = (r['error'],RED) if 'error' in r else (alerts,GOLD if alerts else DIM)
         self.facts.setText(facts+('. '+note if note else ''))
         self.facts.setStyleSheet('color: '+color)

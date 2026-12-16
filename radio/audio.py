@@ -76,6 +76,14 @@ _VERSION = re.compile(
     r'(?i)\b(?:radio\s+(?:mix|edit|version)|(?:full|club)\s+(?:mix|edit|version)|'
     r'(?:extended|extendet|original)(?:\s+(?:club\s+)?(?:mix|edit|version))?)\b'
 )
+_RADIO = re.compile(r'(?i)\b(?:radio|single)\s+(?:mix|edit|version|cut)\b')
+_EXTENDED = re.compile(
+    r'(?i)\b(?:extended|extendet|(?:original|club|full|long|dj)\s+(?:mix|edit|version))\b'
+)
+_ROCK = re.compile(r'(?i)rock|metal|punk|grunge|alternative|indie|post-hardcore|\bemo\b|\bрок\b|метал|панк|альтернатив|\bинди\b')
+_ELECTRONIC = re.compile(
+    r'(?i)electro|house|techno|trance|dance|\bedm\b|dubstep|drum|bass|breaks|hardstyle|рейв|электро|танц|транс|хаус|техно'
+)
 _REMIX = re.compile(r'(?i)\b(?:remix|re-mix|rmx)\b')
 _GROUP = re.compile(r'\([^()]*\)|\[[^\[\]]*\]')
 _SHOW_SUFFIX = re.compile(r'\s*\|\|[^|]*\|\|\s*\d+\s*$')
@@ -119,6 +127,16 @@ def track_identity(stem, tags):
             title = original
     tags['title'] = title
     return tags
+
+
+def traits(stem, tags):
+    """What the labels say about the edit a track needs. The sound decides the rest."""
+    text = f"{stem} {tags.get('title','')}".replace('_',' ')
+    genre = tags.get('genre','')
+    edition = 'radio' if _RADIO.search(text) else 'extended' if _EXTENDED.search(text) else None
+    rock = bool(_ROCK.search(genre) and not _ELECTRONIC.search(genre)
+                and edition != 'extended' and not _REMIX.search(text))
+    return dict(edition=edition,rock=rock)
 
 
 def clean_title(title):
@@ -194,7 +212,8 @@ def metadata(path):
             field,_,value = line.partition('=')
             if field.lower() in ('artist','title','album','genre','date') and value.strip():
                 tags[field.lower()] = re.sub(r'\\([\\=;#])',r'\1',value.strip())
-    return track_identity(path.stem,tags), picture
+    labels = traits(path.stem,tags)
+    return track_identity(path.stem,tags), picture, labels
 
 
 def filename(tags):

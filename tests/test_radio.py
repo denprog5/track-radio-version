@@ -55,7 +55,9 @@ class Analysis(unittest.TestCase):
         samples += .025*np.sin(2*np.pi*650*t)*np.exp(-10*(t%.5))
         samples += .22*np.sin(2*np.pi*440*t)*(t>=12)
         samples *= 10**(-np.maximum(t-180,0)*.17)
-        report = analyze(samples.astype('f'))
+        # Twelve seconds of drums may open a song. The label tells that it is a mix.
+        self.assertEqual(analyze(samples.astype('f'))['treatment'],'whole')
+        report = analyze(samples.astype('f'),edition='extended')
         a,b = report['alternatives'][0]['segments'][0]
         self.assertAlmostEqual(a+LEAD,12,delta=.06)
         self.assertTrue(186 <= b <= 192)

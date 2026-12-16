@@ -2,8 +2,8 @@ import unittest
 
 import numpy as np
 
-from radio.analysis import LEAD, RATE, TAIL, analyze, loose_lines, rhythm, spectrum
-from radio.audio import fades
+from radio.analysis import LEAD, RATE, TAIL, analyze, approach, loose_lines, rhythm, spectrum
+from radio.audio import fades, traits
 from radio.batch import validate
 from radio.phrases import complete, phrase_lines, snap
 
@@ -89,6 +89,46 @@ class Phrases(unittest.TestCase):
         report = analyze(arrangement(128,parts),210)
         (a,_), = report['alternatives'][0]['segments']
         self.assertAlmostEqual(a+LEAD,64*60/128,delta=.06)
+
+    def test_finished_tracks_stay_whole(self):
+        # 4:15 of music without a part for mixing, then the same track with one.
+        body = [(64,'mh'),(128,'kbmh'),(64,'mh'),(128,'kbmh'),(32,'mh'),(128,'kbmh')]
+        report = analyze(arrangement(128,body))
+        self.assertEqual(report['treatment'],'whole')
+        self.assertEqual(report['alternatives'][0]['segments'],[[report['active_start'],report['active_end']]])
+        self.assertGreater(len(report['alternatives']),1)
+        mix = analyze(arrangement(128,[(64,'kh'),*body[1:],(64,'kh')]))
+        (a,b), = mix['alternatives'][0]['segments']
+        self.assertEqual(mix['treatment'],'trimmed')
+        self.assertAlmostEqual(a+LEAD,30,delta=.06)
+        self.assertAlmostEqual(b-TAIL,255,delta=.06)
+        self.assertEqual(mix['alternatives'][-1]['segments'],[[mix['active_start'],mix['active_end']]])
+
+    def test_long_tracks_are_edited_and_keep_the_whole_as_an_option(self):
+        samples = arrangement(128,[(64,'mh'),(192,'kbmh'),(64,'mh'),(192,'kbmh'),(64,'mh'),(48,'kbmh')])
+        report = analyze(samples)
+        self.assertEqual(report['treatment'],'edit')
+        self.assertIn([[report['active_start'],report['active_end']]],[c['segments'] for c in report['alternatives']])
+        self.assertEqual(analyze(samples,edition='radio')['treatment'],'whole')
+        self.assertEqual(analyze(samples,rock=True)['treatment'],'whole')
+
+    def test_approach(self):
+        cases = [((263,False,.4),(False,300)), ((280,False,1.),(False,270)), ((205,True,1.),(False,270)),
+                 ((250,True,.5),(True,260)), ((250,True,1.,'radio'),(False,300)), ((250,False,.5,'extended'),(True,260))]
+        for given,expected in cases:
+            with self.subTest(given=given):
+                self.assertEqual(approach(*given)[:2],expected)
+
+    def test_labels(self):
+        cases = [('Band - Song',{},None,False), ('Band - Song',{'title':'Song (Extended Mix)'},'extended',False),
+                 ('A_-_B_Extended_Mix',{},'extended',False), ('A - B (Original Mix)',{},'extended',False),
+                 ('A - B (Remix Radio Edit)',{},'radio',False), ('A - Extended Family Radio',{},'extended',False),
+                 ('A - B',{'genre':'Alternative Rock'},None,True), ('A - B',{'genre':'Electronic/Alternative'},None,False),
+                 ('A - B (C Remix)',{'genre':'Rock'},None,False), ('A - B',{'genre':'Русский рок'},None,True),
+                 ('A - B',{'genre':'Demo'},None,False), ('A - B',{'genre':'Hardcore'},None,False)]
+        for stem,tags,edition,rock in cases:
+            with self.subTest(stem=stem,tags=tags):
+                self.assertEqual(traits(stem,tags),dict(edition=edition,rock=rock))
 
     def test_insertions_do_not_open_or_close_an_edit(self):
         lines = np.array([32,64,68,100,108,140,160])
