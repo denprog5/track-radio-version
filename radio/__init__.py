@@ -1,2 +1,2 @@
-VERSION = "1.9.0"
+VERSION = "1.10.0"
 REPO = "denprog5/track-radio-version"

@@ -10,12 +10,12 @@ import threading
 from PySide6.QtCore import Qt, QThread, Signal, QPointF, QRectF, QSize, QTimer, QUrl, QSettings, QStandardPaths
 from PySide6.QtGui import (QColor, QPainter, QIcon, QPalette, QPen, QPixmap, QPolygonF, QShortcut,
     QKeySequence)
-from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QtAudio
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QLabel, QPushButton, QHBoxLayout,
     QVBoxLayout, QFileDialog, QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
     QComboBox, QProgressBar, QMessageBox, QFrame, QCheckBox, QSizePolicy, QStyle,
     QStyledItemDelegate, QDialog, QLineEdit, QListWidget, QListWidgetItem, QMenu,
-    QTabBar)
+    QSlider, QTabBar)
 
 from . import VERSION
 from .audio import FORMATS, ffmpeg, fades, render
@@ -87,6 +87,14 @@ QListWidget { padding:4px; }
 QListWidget::item { padding:0 8px; border-radius:4px; }
 QListWidget::item:selected { background:%(RAISED)s; color:%(TEXT)s; }
 QListWidget QLineEdit { padding:0 6px; min-height:0; border-radius:4px; }
+QPushButton#speaker { background:transparent; padding:8px 6px; }
+QPushButton#speaker:hover { background:%(RAISED)s; }
+QPushButton#speaker:focus { border-color:%(MINT)s; }
+QSlider { min-height:24px; }
+QSlider::groove:horizontal { height:4px; background:%(LINE)s; border-radius:2px; }
+QSlider::sub-page:horizontal { background:%(DIM)s; border-radius:2px; }
+QSlider::handle:horizontal { width:12px; height:12px; margin:-4px 0; border-radius:6px; background:%(TEXT)s; }
+QSlider::handle:horizontal:hover, QSlider::handle:horizontal:focus { background:%(MINT)s; }
 QTabBar { background:transparent; }
 QTabBar::tab { background:transparent; color:%(DIM)s; border-radius:9px; padding:6px 12px; margin-right:4px; }
 QTabBar::scroller { width:56px; }
@@ -184,6 +192,16 @@ def glyph(kind, size, color, ratio=1):
     elif kind=='pause':
         p.drawRect(QRectF(3,2,3.6,12))
         p.drawRect(QRectF(9.4,2,3.6,12))
+    elif kind in ('sound','mute'):
+        p.drawPolygon(QPolygonF([QPointF(*xy) for xy in ((1,5.5),(4,5.5),(8,2),(8,14),(4,10.5),(1,10.5))]))
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(color),1.6,Qt.SolidLine,Qt.RoundCap))
+        if kind=='sound':
+            p.drawArc(QRectF(6.5,5,6,6),-60*16,120*16)
+            p.drawArc(QRectF(4.5,2.5,11,11),-55*16,110*16)
+        else:
+            p.drawLine(QPointF(10.8,5.8),QPointF(15,10.2))
+            p.drawLine(QPointF(15,5.8),QPointF(10.8,10.2))
     elif kind=='dot':
         p.drawEllipse(QPointF(8,8),4,4)
     else:
@@ -239,6 +257,22 @@ def logo():
         p.drawRoundedRect(14+i*15,(96-h)//2,9,h,4,4)
     p.end()
     return pix
+
+
+class Volume(QSlider):
+    """A click sets the level under the cursor instead of moving by a step."""
+    def __init__(self):
+        super().__init__(Qt.Horizontal)
+        self.setRange(0,100)
+        self.setFixedWidth(84)
+        self.setFocusPolicy(Qt.TabFocus)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def mousePressEvent(self,event):
+        if event.button()==Qt.LeftButton:
+            edge = 6  # Half of the handle.
+            self.setValue(round((event.position().x()-edge)/(self.width()-2*edge)*100))
+        super().mousePressEvent(event)
 
 
 class Wave(QWidget):
@@ -721,6 +755,7 @@ class Window(QMainWindow):
         actions = QHBoxLayout()
         actions.setSpacing(8)
         self.icons = {False:icon('play'),True:icon('pause')}
+        self.speakers = {False:icon('sound',DIM),True:icon('mute',GOLD)}
         self.play = button('',self.toggle)
         self.play.setIcon(self.icons[False])
         self.play.setAccessibleName('Воспроизведение')
@@ -728,8 +763,17 @@ class Window(QMainWindow):
         self.clock = label('0:00.0','clock')
         self.clock.setMinimumWidth(78)
         self.clock.setAlignment(Qt.AlignCenter)
-        self.preview = button('Слушать результат',lambda:self.listen_edit())
+        self.preview = button('Результат',lambda:self.listen_edit())
+        self.preview.setIcon(icon('play'))
         self.preview.setToolTip('Прослушать выбранный отрезок с затуханиями')
+        self.speaker = button('',lambda:self.audio.setMuted(not self.audio.isMuted()),'speaker')
+        self.speaker.setAccessibleName('Без звука')
+        self.volume = Volume()
+        self.volume.setAccessibleName('Громкость прослушивания')
+        self.volume.setValue(self.settings.value('volume',100,type=int))
+        self.volume.valueChanged.connect(self.set_volume)
+        self.audio.mutedChanged.connect(self.show_volume)
+        self.apply_volume()
         self.mark_in = button('Начало',lambda:self.at_cursor(0))
         self.mark_out = button('Конец',lambda:self.at_cursor(1))
         self.mark_in.setToolTip('Поставить начало на курсор (I)')
@@ -751,8 +795,9 @@ class Window(QMainWindow):
         self.folder.setIcon(icon('folder'))
         self.folder.setAccessibleName('Показать файл')
         self.folder.setToolTip('Показать готовый файл в Проводнике')
-        for widget in (self.play,self.clock,self.preview):
+        for widget in (self.play,self.clock,self.preview,self.speaker):
             actions.addWidget(widget)
+        actions.addWidget(self.volume)
         actions.addStretch()
         for widget in (self.mark_in,self.mark_out,self.snap,self.undo,self.reset):
             actions.addWidget(widget)
@@ -1576,6 +1621,24 @@ class Window(QMainWindow):
                 pass
             self.preview_path = None
         self.play_state()
+
+    def set_volume(self,level):
+        self.settings.setValue('volume',level)
+        self.audio.setMuted(False)
+        self.apply_volume()
+
+    def apply_volume(self):
+        """Only for listening. The level of exported files does not depend on it."""
+        # Half of the slider should sound half as loud.
+        self.audio.setVolume(QtAudio.convertVolume(self.volume.value()/100,QtAudio.LogarithmicVolumeScale,
+                                                   QtAudio.LinearVolumeScale))
+        self.show_volume()
+
+    def show_volume(self,*_):
+        silent = self.audio.isMuted() or not self.volume.value()
+        self.speaker.setIcon(self.speakers[silent])
+        self.speaker.setToolTip('Включить звук' if self.audio.isMuted() else 'Выключить звук')
+        self.volume.setToolTip(f'Громкость прослушивания {self.volume.value()}%. На готовый файл не влияет')
 
     def play_state(self,*_):
         active = self.rendering or self.pending_play is not None or self.player.isPlaying()
