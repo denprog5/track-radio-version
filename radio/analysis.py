@@ -7,7 +7,8 @@ from .structure import classify, priorities
 RATE = 8000
 FPS = 100
 HOP = RATE // FPS
-LEAD = .04  # A cut opens just before the beat, so the fade-in spares its attack.
+LEAD = 1.25  # The fade-in runs before the first phrase, so its downbeat sounds in full.
+TAIL = 1.  # The fade-out starts after the last phrase, on the downbeat that resolves it.
 
 
 def scale(x):
@@ -25,6 +26,61 @@ def spectrum(samples):
         power = np.abs(np.fft.rfft(batch)) ** 2
         bands[pos:pos + len(batch)] = np.sqrt(np.add.reduceat(power, edges, axis=1))
     return bands
+
+
+def pulse(flux, bpm):
+    """How sharply the attacks of the whole track gather on one phase of a beat."""
+    position = (np.arange(len(flux))*bpm/6000 % 1 * 24).astype(int)
+    count = np.bincount(position,minlength=24)
+    return float((np.bincount(position,weights=flux,minlength=24)/np.maximum(count,1)).max()
+                 / max(float(flux.std()),1e-8))
+
+
+def steady_tempo(flux):
+    """The tempo whose beat keeps its phase from the first minute to the last."""
+    size = 1 << 20
+    power = np.abs(np.fft.rfft(flux,size))
+    tempos = np.arange(70,182,.01)
+    score = sum(power[np.rint(tempos*k*size/6000).astype(int)] for k in (1,2,4))
+    return float(tempos[score.argmax()])
+
+
+def kick_offset(bands, flux, bpm, offset):
+    """Move the grid to the kick when a loud hat or an off-beat bass holds it.
+
+    Two independent signs must agree on the new place: the low end strikes there,
+    and the sections of the track change there. An off-beat bass has only the first."""
+    beat = 6000/bpm
+    span = round(4*beat)
+    if len(bands) < 60*FPS:
+        return offset
+    def slot(frames):
+        return np.rint((frames-offset)/beat % 1 * 16).astype(int) % 16
+    levels = np.log1p(bands/max(float(np.percentile(bands,75)),1e-6))
+    sums = np.vstack([np.zeros(levels.shape[1]),np.cumsum(levels,axis=0,dtype='d')])
+    at = np.arange(span,len(bands)-span)
+    change = np.linalg.norm(sums[at+span]-2*sums[at]+sums[at-span],axis=1)
+    floor = .35*change.max()
+    votes = np.zeros(16)
+    for _ in range(24):
+        i = int(change.argmax())
+        if change[i] <= floor:
+            break
+        votes[slot(at[i])] += change[i]
+        change[max(0,i-2*span):i+2*span] = 0
+    low = np.linalg.norm(bands[:,:3],axis=1)
+    places = slot(np.arange(len(low)))
+    strikes = (np.bincount(places,weights=np.maximum(np.diff(low,prepend=low[:1]),0),minlength=16)
+               / np.maximum(np.bincount(places,minlength=16),1))
+    around = np.array([np.roll(votes,1),votes,np.roll(votes,-1)]).sum(0)
+    score = around*np.max([np.roll(strikes,1),strikes,np.roll(strikes,-1)],axis=0)
+    best = int(score.argmax())
+    if best in (15,0,1) or score[best] < 2*score[0]:
+        return offset
+    # Fine timing comes from all bands, as for any other grid.
+    places = offset+best/16*beat+np.arange(-.1*beat,.1*beat)
+    beats = np.arange(1,len(flux)/beat-3)*beat
+    return int(round(places[np.argmax([flux[np.rint(p+beats).astype(int)].mean() for p in places])] % beat))
 
 
 def rhythm(bands):
@@ -47,9 +103,16 @@ def rhythm(bands):
             corr = np.fft.irfft(np.abs(np.fft.rfft(x, n)) ** 2)
         period = (center - 9 + np.argmax(corr[center-9:center+10])) / mult
     bpm = round(6000 / period, 2)
+    # Syncopated drums can pass for a tempo that is 4:3 or 3:2 of the real one.
+    if len(x) >= 60*FPS:
+        tempo = steady_tempo(x)
+        # Half and double time share their phrases, so keep the usual choice.
+        tempo *= next((k for k in (.5,1,2) if abs(bpm/(tempo*k)-1) < .003),1)
+        if pulse(x,tempo) > max(.3,.8*pulse(x,bpm)):
+            bpm = round(tempo,2)
     if abs(bpm - round(bpm)) < .035:
         bpm = round(bpm)
-        period = 6000 / bpm
+    period = 6000 / bpm
     # Resolve half-time estimates only with strong independent bass pulses.
     if bpm <= 90:
         low = np.linalg.norm(bands[:,:3],axis=1)
@@ -62,15 +125,34 @@ def rhythm(bands):
     phase = np.rint(np.arange(len(x)) % period).astype(int) % round(period)
     histogram = np.bincount(phase, weights=flux, minlength=round(period))
     offset = int(np.argmax(histogram + np.roll(histogram, 1) + np.roll(histogram, -1)))
+    offset = kick_offset(bands,flux,bpm,offset)
     # Onset is measured near the middle of a 64 ms window.
     confidence = float(np.clip((score.max() - .05) * 1.15, 0, 1))
+    if len(x) >= 60*FPS:
+        # A steady pulse carries the grid even when fills hide the plain repetition.
+        # Without one the grid drifts away from the music, however regular it looks.
+        steady = min(1.,.76*pulse(x,bpm))
+        confidence = max(confidence,steady) if steady >= .38 else min(confidence,steady)
     return float(bpm), (offset + 3) / FPS, confidence
 
 
-def even_grid(start, end, step=10.):
-    """Plain steps for music without a reliable beat."""
+def loose_lines(bands, start, end, step=10.):
+    """Without a reliable beat, cut about every ten seconds where the sound changes most."""
     points = np.arange(start, end, step)
-    return np.r_[start, points[(points > start + .35*step) & (points < end - .35*step)], end]
+    points = points[(points > start + .35*step) & (points < end - .35*step)]
+    levels = np.log1p(bands)
+    sums = np.vstack([np.zeros(levels.shape[1]),np.cumsum(levels,axis=0,dtype='d')])
+    attack = np.maximum(np.diff(levels,axis=0,prepend=levels[:1]),0).sum(1)
+    lines = []
+    for t in points:
+        last = min(len(bands)-200,round(min(t+4,end-2)*FPS))
+        near = np.arange(max(200,round((t-4)*FPS)),last)
+        if len(near):
+            change = np.linalg.norm(sums[near+200]-2*sums[near]+sums[near-200],axis=1)
+            k = int(near[change.argmax()])
+            t = (k-20+int(attack[k-20:k+20].argmax())+3)/FPS
+        lines.append(t)
+    return np.r_[start,lines,end]
 
 
 def describe(bands, times):
@@ -108,7 +190,8 @@ def section_strength(times, strength, structure, beat):
     return strength
 
 
-def plan(times, q, target, structure, beat, strength=None):
+def plan(times, q, target, structure, beat, strength=None, edges=None):
+    """Rank continuous cuts. edges marks the times that may open and close one."""
     count = len(q)
     total = times[-1] - times[0]
     if total <= min(240, target + 30):
@@ -123,11 +206,16 @@ def plan(times, q, target, structure, beat, strength=None):
     # Keep a continuous source range. Apply the exclusion before ranking so
     # even the optional near-target choice cannot start halfway through a lull.
     earliest = np.searchsorted(times,times+160)
-    latest = np.searchsorted(times,times+300-LEAD,side='right')
-    for a in range(count):
-        if in_breakdown(times[a],structure):
-            continue
-        candidates.extend((a,b) for b in range(earliest[a],latest[a]))
+    latest = np.searchsorted(times,times+300-LEAD-TAIL,side='right')
+    opens,closes = edges if edges else np.ones((2,count+1),dtype=bool)
+    starts = [a for a in range(count) if not in_breakdown(times[a],structure)]
+    # The first and the last phrase must be complete. Length never overrides that
+    # while the track has such a pair of lines at all.
+    for strict in (True,False):
+        candidates.extend((a,b) for a in starts if opens[a] or not strict
+                          for b in range(earliest[a],latest[a]) if closes[b] or not strict)
+        if candidates:
+            break
     if not candidates:
         raise ValueError("Не удалось выбрать границы")
     a, b = np.array(candidates).T
@@ -258,13 +346,15 @@ def analyze(samples, target=210, trim_only=False):
     bpm, phase, confidence = rhythm(bands)
     locked = confidence >= .38
     beat = 60/bpm
-    phrases = strength = None
+    phrases = strength = edges = None
     if locked and end-start >= 20*beat:
         phrases = analyse(bands,FPS,bpm,phase,start,end)
         times = np.r_[start,phrases['times'],end]
         strength = np.r_[1.,phrases['strength'],1.]
+        # The track's own first and last sections are natural edges.
+        edges = [np.r_[True,phrases[side],True] for side in ('opens','closes')]
     else:
-        times = even_grid(start,end)
+        times = loose_lines(bands,start,end)
     q = describe(bands, times)
     intro = drum_intro(bands,bpm,phase,start,end) if locked and end-start > 160 else start
     tail = decay_end(samples,start,end) if end-start > 160 else end
@@ -272,18 +362,20 @@ def analyze(samples, target=210, trim_only=False):
     if phrases:
         structure = snap(structure,phrases,beat)
         strength = section_strength(times,strength,structure,beat)
-        near = phrases['times'][np.abs(phrases['times']-intro) < 1.5*beat]
-        if intro > start and len(near):
-            intro = float(near[np.argmin(np.abs(near-intro))])
         intro = max(intro,phrases['intro'])
+        if intro > start:
+            # Bare drums may end inside a phrase. Open on the line that follows.
+            ahead = times[edges[0] & (times > intro-1.5*beat)]
+            intro = float(ahead[0]) if ahead[0] < min(end,intro+33*beat) else start
     if trim_only:
         if end-start > 300:
             raise ValueError('После удаления тишины остаётся больше 5 минут. Выберите обычный монтаж')
         choices = [dict(segments=[[start,end]],score=1.,coverage=1.)]
     else:
-        choices = plan(times,q,target,structure,beat,strength)
+        choices = plan(times,q,target,structure,beat,strength,edges)
     drum_end = next((r['start'] for r in structure if r['kind']=='drum_outro'),end)
     core = core_mask(q)
+    closes = edges[1] if edges else np.ones(len(times),dtype=bool)
     for choice in ([] if trim_only else choices):
         segments = choice['segments']
         spare = sum(b-a for a,b in segments)-160
@@ -296,7 +388,7 @@ def analyze(samples, target=210, trim_only=False):
         # A short edit may not have enough spare time for the whole outro.
         # Stop at the earliest phrase line that keeps 160 s of the original.
         stops = times[(times >= drum_end-.01) & (times < segments[-1][1]-.1)
-                      & (times >= segments[-1][1]-spare)]
+                      & (times >= segments[-1][1]-spare) & closes]
         if len(stops):
             spare -= segments[-1][1]-stops[0]
             segments[-1][1] = round(float(stops[0]),4)
@@ -306,8 +398,11 @@ def analyze(samples, target=210, trim_only=False):
         kept = sum(np.maximum(0,np.minimum(times[1:],b)-np.maximum(times[:-1],a))
                    for a,b in segments)
         choice['coverage'] = round(float(kept[core].sum()/np.diff(times)[core].sum()),3)
-        if segments[0][0] > start+LEAD:
-            segments[0][0] = round(segments[0][0]-LEAD,4)
+        a,b = segments[0]
+        if a > start:
+            segments[0][0] = round(max(start,a-LEAD),4)
+        if b < tail:
+            segments[0][1] = round(min(tail,b+TAIL),4)
     # Edge adjustments can turn neighbouring candidates into the same cut.
     choices = [c for i,c in enumerate(choices)
                if all(c['segments']!=other['segments'] for other in choices[:i])]

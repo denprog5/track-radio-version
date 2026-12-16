@@ -2,9 +2,10 @@ import unittest
 
 import numpy as np
 
-from radio.analysis import LEAD, RATE, analyze
+from radio.analysis import LEAD, RATE, TAIL, analyze, loose_lines, rhythm, spectrum
+from radio.audio import fades
 from radio.batch import validate
-from radio.phrases import phrase_lines, snap
+from radio.phrases import complete, phrase_lines, snap
 
 
 def arrangement(bpm, parts, seed=3):
@@ -40,7 +41,10 @@ class Phrases(unittest.TestCase):
         report = analyze(arrangement(bpm,parts),220)
         (a,b), = report['alternatives'][0]['segments']
         self.assertAlmostEqual(a+LEAD,start*60/bpm,delta=.06)
-        self.assertAlmostEqual(b,end*60/bpm,delta=.06)
+        self.assertAlmostEqual(b-TAIL,end*60/bpm,delta=.06)
+        envelope = fades([[a,b]],report)
+        self.assertAlmostEqual(envelope['in_seconds'],LEAD,delta=.01)
+        self.assertAlmostEqual(envelope['out_seconds'],TAIL,delta=.01)
         return report
 
     def test_drum_edges_with_and_without_kick(self):
@@ -60,8 +64,79 @@ class Phrases(unittest.TestCase):
         for choice in report['alternatives']:
             (a,b), = choice['segments']
             for low,high in ((160,224),(352,416)):
-                self.assertFalse(low*beat+1 < b < (high+1)*beat)
+                self.assertFalse(low*beat+1 < b-TAIL < (high+1)*beat)
                 self.assertFalse(low*beat+1 < a+LEAD < high*beat-1)
+
+    def test_length_never_breaks_a_phrase(self):
+        # No pair of lines is exactly as long as the target.
+        parts = [(64,'kh'),(128,'kbmh'),(72,'mh'),(160,'kbmh'),(64,'mh'),(128,'kbmh'),(64,'kh')]
+        borders = np.cumsum([0]+[n for n,_ in parts])
+        for bpm in (124,138):
+            beat = 60/bpm
+            for target in (170,200,223,251,290):
+                report = analyze(arrangement(bpm,parts),target)
+                for choice in report['alternatives']:
+                    (a,b), = choice['segments']
+                    with self.subTest(bpm=bpm,target=target,cut=(a,b)):
+                        for t in [a+LEAD]*(a>0)+[b-TAIL]*(b<report['decay_end']):
+                            # Every phrase here counts from the border before it.
+                            offset = t/beat-borders[borders <= t/beat+.2][-1]
+                            self.assertLess(abs(offset-round(offset/8)*8),.2)
+
+    def test_pickup_before_a_phrase_does_not_open_the_edit(self):
+        # The melody enters four beats early, as a pickup into beat 64.
+        parts = [(60,'kh'),(4,'kmh'),(128,'kbmh'),(64,'mh'),(192,'kbmh'),(64,'kh')]
+        report = analyze(arrangement(128,parts),210)
+        (a,_), = report['alternatives'][0]['segments']
+        self.assertAlmostEqual(a+LEAD,64*60/128,delta=.06)
+
+    def test_insertions_do_not_open_or_close_an_edit(self):
+        lines = np.array([32,64,68,100,108,140,160])
+        opens,closes = complete(lines,np.array([1,.3,1,1,.9,1,1.]))
+        self.assertEqual(list(opens),[True,False,True,True,True,False,True])
+        self.assertEqual(list(closes),[True,True,False,True,True,True,False])
+
+    def test_syncopation_does_not_change_the_tempo(self):
+        # Accents on every third half-beat repeat better at 4:3 of the tempo.
+        for bpm in (126,137,150):
+            t = np.arange(120*RATE)/RATE
+            beat = t*bpm/60
+            noise = np.random.default_rng(5).standard_normal(len(t))
+            samples = .4*np.exp(-14*(beat%1))*np.sin(2*np.pi*60*t)
+            samples += .3*np.exp(-14*(beat%4%.75))*np.sin(2*np.pi*700*t)+.02*noise
+            found = rhythm(spectrum(samples.astype('f')))[0]
+            self.assertLess(min(abs(found/bpm-k) for k in (.5,1)),.002)
+
+    def test_grid_stays_on_the_kick(self):
+        # Loud hats a quarter of a beat away, or an off-beat bass, must not hold the grid.
+        bpm = 128
+        for hat,bass in ((.25,None),(.5,None),(None,.5)):
+            with self.subTest(hat=hat,bass=bass):
+                total = 64+128+64+192+64
+                t = np.arange(round(total*60/bpm*RATE))/RATE
+                beat = t*bpm/60
+                noise = np.random.default_rng(8).standard_normal(len(t))
+                body = ((beat>=64) & (beat<192)) | ((beat>=256) & (beat<448))
+                kick = (beat<192) | (beat>=256)
+                samples = .5*kick*np.exp(-9*(beat%1))*np.sin(2*np.pi*55*t)
+                samples += .12*body*np.sin(2*np.pi*440*t)
+                if hat:
+                    samples += .5*np.exp(-25*((beat-hat)%1))*noise
+                if bass:
+                    samples += .35*body*np.exp(-6*((beat-bass)%1))*np.sin(2*np.pi*80*t)
+                report = analyze(samples.astype('f'),210)
+                for choice in report['alternatives']:
+                    (a,b), = choice['segments']
+                    for moment in [a+LEAD]*(a>0)+[b-TAIL]*(b<report['decay_end']):
+                        position = moment*bpm/60
+                        self.assertLess(abs(position-round(position/8)*8),.15)
+
+    def test_loose_lines_stay_inside_the_music(self):
+        noise = np.random.default_rng(1).random((9000,12))
+        for end in np.arange(70,85,.7):
+            noise[round(end*100)-60:] *= 3  # The strongest change is next to the end.
+            lines = loose_lines(noise,.5,end)
+            self.assertTrue(np.all(np.diff(lines) > 1),lines)
 
     def test_cuts_stay_within_five_minutes(self):
         for parts in ([(1600,'kbmh')],[(300,'mh'),(400,'kbmh'),(300,'mh')]):

@@ -258,7 +258,8 @@ def audit_structure(structure, segments):
         first,last = row['start'],row['end']
         offset = 0.
         for a,b in segments:
-            if a-.25 <= first < b:
+            # The fade-out after the last phrase may touch the attack of the next drop.
+            if a-.25 <= first < b-1.5:
                 kept.append(dict(source=first,output=round(offset+max(0,first-a),3)))
                 if b-first < min(4,last-first)-.1:
                     cut.append(first)

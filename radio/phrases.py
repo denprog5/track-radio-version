@@ -132,8 +132,22 @@ def dj_edges(bass, mid, activity, ringing, lines):
     return (0,n) if outro-intro < n/3 else (int(intro),int(outro))
 
 
+def complete(lines, strength):
+    """Lines followed by a complete phrase, and lines that a complete phrase precedes.
+
+    Two bars inserted between phrases belong to either side if the sound changes there.
+    A lone bar or an odd number of beats is a pickup or a fill in the middle of something."""
+    gaps = np.diff(lines)
+    whole = (gaps >= 16) & (gaps%8 == 0)
+    after,before = np.r_[whole,True],np.r_[True,whole]
+    clear = strength >= .6
+    return (after | np.r_[gaps==8,False] & before & clear,
+            before | np.r_[False,gaps==8] & after & clear)
+
+
 def analyse(bands, fps, bpm, phase, start, end):
-    """Return beat times, line indices, line strengths and the DJ intro and outro beats."""
+    """Return line times, their strengths, the lines that may open or close an edit,
+    and the times where the DJ intro ends and the DJ outro starts."""
     times,edges = beat_edges(bands,fps,bpm,phase,start,end)
     bass,mid,treble,activity,change = evidence(bands,edges)
     strength = change_strength(bass,(mid+treble)/2,change)
@@ -143,7 +157,8 @@ def analyse(bands, fps, bpm, phase, start, end):
     flux = np.maximum(np.diff(np.log1p(bands),axis=0,prepend=bands[:1]),0).sum(axis=1)
     moments = np.array([align(flux,fps,60/bpm,times[i]) for i in lines])
     near = np.array([strength[max(0,i-1):i+2].max() for i in lines])
-    return dict(times=moments,strength=np.minimum(near,1),
+    opens,closes = complete(lines,near)
+    return dict(times=moments,strength=np.minimum(near,1),opens=opens,closes=closes,
                 intro=moments[lines==intro][0] if intro in lines else start,
                 outro=moments[lines==outro][0] if outro in lines else end)
 

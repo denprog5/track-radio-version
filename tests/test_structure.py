@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from radio.analysis import RATE, analyze, plan
+from radio.analysis import RATE, TAIL, analyze, plan
 from radio.structure import audit_structure, classify, novelty, priorities
 
 
@@ -104,7 +104,7 @@ class Structure(unittest.TestCase):
                 segments = result['alternatives'][0]['segments']
                 self.assertGreaterEqual(sum(b-a for a,b in segments),160)
                 if bpm==140:
-                    self.assertAlmostEqual(segments[-1][1],.19+448*60/bpm,delta=60/bpm)
+                    self.assertAlmostEqual(segments[-1][1]-TAIL,.19+448*60/bpm,delta=60/bpm)
 
     def test_no_drops_on_uniform_bass_or_uncertain_tempo(self):
         bands = np.ones((16000,12))

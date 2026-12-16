@@ -397,6 +397,8 @@ class Window(QMainWindow):
         self.included = set()
         self.rows = {}
         self.completed = {}
+        self.index = {}
+        self.pending = set()
         self.settings = settings or QSettings('TrackRadioVersion','Editor')
         self.drafts = {}
         self.tasks = set()
@@ -517,7 +519,7 @@ class Window(QMainWindow):
         self.mark_out.setToolTip('Поставить конец на курсор (O)')
         self.snap = QCheckBox('Привязка')
         self.snap.setChecked(self.settings.value('snap',True,type=bool))
-        self.snap.setToolTip('К границам секций и фраз. Alt временно отключает')
+        self.snap.setToolTip('К границам квадратов с запасом на фейд. Alt временно отключает')
         self.wave.snap = self.snap.isChecked()
         self.snap.toggled.connect(self.set_snap)
         self.undo = button('Отменить',self.revert,'flat')
@@ -621,7 +623,7 @@ class Window(QMainWindow):
         self.player.playbackStateChanged.connect(self.play_state)
         self.player.errorOccurred.connect(self.media_error)
         self.shortcuts = []
-        for key,fn in [('Space',self.toggle),('Ctrl+Z',self.revert),
+        for key,fn in [('Space',self.toggle),('Ctrl+Z',self.revert),('Del',self.remove_track),
                        ('I',lambda:self.at_cursor(0)),('O',lambda:self.at_cursor(1)),
                        ('Left',lambda:self.seek(self.cursor_seconds-.1)),
                        ('Right',lambda:self.seek(self.cursor_seconds+.1))]:
@@ -772,6 +774,7 @@ class Window(QMainWindow):
                 item = QTableWidgetItem(text)
                 item.setToolTip(str(p))
                 if j==0:
+                    item.setToolTip(f'{p}\nDel — убрать из списка, файл останется на диске')
                     item.setCheckState(Qt.Checked)
                 elif j<4:
                     item.setTextAlignment(Qt.AlignRight|Qt.AlignVCenter)
@@ -781,6 +784,40 @@ class Window(QMainWindow):
         self.card.setVisible(bool(paths))
         self.library.setVisible(bool(paths))
         self.progress.setValue(0)
+
+    def remove_track(self):
+        """Take the selected track off the list. Its file and saved edits stay."""
+        row = self.table.currentRow()
+        if row<0 or self.busy in ('export','search'):
+            return
+        path = self.paths[row]
+        if self.busy=='analyze' and path in self.pending:
+            self.pending.discard(path)
+            self.progress.setMaximum(max(1,self.progress.maximum()-1))  # Zero means an endless bar.
+        self.paths = self.paths[:row]+self.paths[row+1:]
+        self.index = {p:i for i,p in enumerate(self.paths)}
+        def shift(i):
+            return i-(i>row)
+        self.included = {shift(i) for i in self.included if i!=row}
+        for name in ('rows','drafts','completed'):
+            setattr(self,name,{shift(i):v for i,v in getattr(self,name).items() if i!=row})
+        # The selection must not be read before the tracks match the rows again.
+        self.table.blockSignals(True)
+        self.table.removeRow(row)
+        self.table.selectRow(min(row,len(self.paths)-1))
+        self.table.blockSignals(False)
+        self.detail()
+        self.update_selection()
+        if not self.busy:
+            self.lock(False)
+        if self.paths:
+            self.status.setText(f'Убран из списка: {path.stem}')
+            return
+        self.stop.set()
+        self.empty.show()
+        self.card.hide()
+        self.library.hide()
+        self.status.setText('Список пуст. Перетащите треки или папку')
 
     def track_checked(self,item):
         if item.column()!=0:
@@ -912,6 +949,7 @@ class Window(QMainWindow):
         self.status.setText('Анализ…' if preview else 'Экспорт…')
         overrides = {}
         self.completed = {}
+        self.pending = set(paths)
         if not preview:
             for path in paths:
                 i = self.index[path]
@@ -937,10 +975,15 @@ class Window(QMainWindow):
                 self.queued = False
                 self.start_batch()
         self.task(lambda:run(paths,stop=self.stop,preview=preview,target=target,
-                             trim_only=trim_only,per_file=overrides),self.received,done)
+                             trim_only=trim_only,per_file=overrides,
+                             wanted=lambda p:p in self.index),self.received,done)
 
     def received(self,r):
-        i = self.index[Path(r['source'])]
+        path = Path(r['source'])
+        if path not in self.index:
+            return  # Taken off the list while it was being analysed.
+        self.pending.discard(path)
+        i = self.index[path]
         before = self.rows.get(i,{})
         if 'error' in r and 'segments' in before:
             # A failed export must not discard the analysis. The user can retry.
@@ -1204,7 +1247,7 @@ class Window(QMainWindow):
         self.play_state()
         dest = Path(self.temp.name)/f'{token}.mp3'
         def decode():
-            envelope = fades(spans,r['active_end'],r['decay_end'],r['active_start'])
+            envelope = fades(spans,r)
             render(r['source'],dest,spans,envelope,r['source_gain_db'])
             yield dest
         def ready(path):

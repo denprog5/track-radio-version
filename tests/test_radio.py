@@ -11,7 +11,7 @@ from mutagen.flac import FLAC
 import numpy as np
 
 from main import cli, verify
-from radio.analysis import RATE, analyze, decay_end, drum_intro
+from radio.analysis import LEAD, RATE, TAIL, analyze, decay_end, drum_intro
 from radio.audio import clean_title, fades, ffmpeg, inspect, metadata
 from radio.batch import discover, process, run, sidecar, validate
 from radio.update import unpack
@@ -41,35 +41,41 @@ class Analysis(unittest.TestCase):
     def test_dj_edges(self):
         time = np.arange(330*RATE)/RATE
         samples = .25*np.sin(2*np.pi*60*time)*np.exp(-10*(time%.5))
-        samples += .22*np.sin(2*np.pi*440*time)*(time>60)*(time<270)
+        samples += .22*np.sin(2*np.pi*440*time)*(time>60)*(time<268)
         r = analyze(samples.astype('f'))
         self.assertAlmostEqual(r['bpm'],120,delta=.1)
         first = r['alternatives'][0]['segments']
         self.assertEqual(len(first),1)
-        self.assertAlmostEqual(first[0][0],60,delta=.5)
-        self.assertAlmostEqual(first[0][1],270,delta=4)
+        self.assertAlmostEqual(first[0][0]+LEAD,60,delta=.06)
+        self.assertAlmostEqual(first[0][1]-TAIL,268,delta=.06)
 
     def test_short_mix_with_drum_intro(self):
         t = np.arange(195*RATE)/RATE
         samples = .5*np.sin(2*np.pi*60*t)*np.exp(-8*(t%.5))
         samples += .025*np.sin(2*np.pi*650*t)*np.exp(-10*(t%.5))
         samples += .22*np.sin(2*np.pi*440*t)*(t>=12)
-        samples *= 10**(-np.maximum(t-185,0)*.25)
+        samples *= 10**(-np.maximum(t-180,0)*.17)
         report = analyze(samples.astype('f'))
         a,b = report['alternatives'][0]['segments'][0]
-        self.assertAlmostEqual(a,12,delta=.45)
-        self.assertTrue(190 <= b <= 193)
+        self.assertAlmostEqual(a+LEAD,12,delta=.06)
+        self.assertTrue(186 <= b <= 192)
         self.assertGreaterEqual(b-a,160)
-        self.assertEqual(fades([[a,b]],report['active_end'], report['decay_end']),
-                         dict(in_seconds=.04,out_seconds=1.2))
+        envelope = fades([[a,b]],report)
+        self.assertAlmostEqual(envelope['in_seconds'],LEAD,delta=.01)
+        self.assertEqual(envelope['out_seconds'],1.2)
 
     def test_protect_musical_edges(self):
         bands = np.ones((20000,12),'f')
         self.assertEqual(drum_intro(bands,120,0,0,200),0)
         values = np.repeat([1.]*10+[.25]*18+[.15,.09,.04,.02,.008,.003,.001,.0005],RATE//2)
         self.assertEqual(decay_end(values,0,18),18)
-        self.assertEqual(fades([[5,200]],250,250),dict(in_seconds=.04,out_seconds=2.2))
-        self.assertEqual(fades([[0,250]],250,250),dict(in_seconds=.008,out_seconds=.12))
+        report = dict(active_start=0,active_end=250,decay_end=250,
+                      sections=[dict(start=t) for t in (0,20,40,180)])
+        for cut,fade_in,fade_out in (([5,200],.04,2.2),([0,250],.008,.12),([18.75,181],1.25,1),
+                                     ([20,180],.04,.12)):
+            result = fades([cut],report)
+            self.assertAlmostEqual(result['in_seconds'],fade_in)
+            self.assertAlmostEqual(result['out_seconds'],fade_out)
 
     def test_weak_rhythm(self):
         r = analyze(np.random.default_rng(42).standard_normal(RATE*390,dtype='f')*.1)

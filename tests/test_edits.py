@@ -11,7 +11,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from radio.audio import ffmpeg
-from radio.batch import process
+from radio.batch import process,run
 from radio.editing import draft_key,moved,output_to_source,source_to_output,points
 from radio.gui import Window
 
@@ -33,10 +33,12 @@ class Editing(unittest.TestCase):
             end = round(7+i*.0371,4)
             (a,b), = moved([[0,end]],(0,0),999,500)
             self.assertAlmostEqual(b-a,.5,places=4)
-        report = dict(duration=300,structure=[dict(kind='breakdown',start=100,end=180)],
-                      sections=[dict(start=110,end=130)])
-        self.assertEqual(points(report,0),[0,100,180,300])
-        self.assertIn(110,points(report,1))
+        report = dict(duration=300,active_start=1,active_end=299,decay_end=295,
+                      structure=[dict(kind='breakdown',start=100,end=180)],
+                      sections=[dict(start=t) for t in (1,2,100,110,180,298.5)])
+        # A snapped border leaves room for the fade outside the phrase.
+        self.assertEqual(points(report,0),[0,1,98.75,178.75,297.25])
+        self.assertEqual(points(report,1),[3,101,111,181,295,299,300])
 
     def setUp(self):
         self.app = QApplication.instance() or QApplication([])
@@ -225,6 +227,78 @@ class Editing(unittest.TestCase):
         self.assertFalse(w.apply.isEnabled())
         w.all_tracks.click()
         self.assertTrue(w.go.isEnabled())
+
+    def test_delete_key_takes_a_track_off_the_list(self):
+        for name in 'ABC':
+            self.track(f'Band - {name}.wav')
+        w = self.open()
+        w.table.selectRow(2)
+        w.edit([[2,7]])
+        w.table.item(0,0).setCheckState(Qt.Unchecked)
+        w.table.selectRow(1)
+        w.table.setFocus()
+        QTest.keyClick(w.table,Qt.Key_Delete)
+        self.assertEqual([p.stem for p in w.paths],['Band - A','Band - C'])
+        self.assertEqual(w.table.rowCount(),2)
+        self.assertEqual(w.included,{1})
+        self.assertEqual(w.count.text(),'Выбрано 1 из 2')
+        # The next track takes the place of the removed one with its own edit.
+        self.assertEqual(w.table.currentRow(),1)
+        self.assertEqual(w.title.text(),w.table.item(1,0).text())
+        self.assertEqual(w.draft().manual,[[2,7]])
+        self.assertEqual(w.wave.report['segments'],[[2,7]])
+        w.go.click()
+        QTest.keyClick(w.table,Qt.Key_Delete)  # Ignored during an export.
+        self.assertEqual(len(w.paths),2)
+        self.wait(lambda:not w.tasks)
+        self.assertEqual([x.stem for x in (self.root/'Radio').glob('*.mp3')],['Band - C'])
+        QTest.keyClick(w.table,Qt.Key_Delete)
+        self.assertEqual(w.table.currentRow(),0)
+        QTest.keyClick(w.table,Qt.Key_Delete)
+        self.assertFalse(w.paths or w.rows or w.drafts or w.included)
+        self.assertTrue(w.empty.isVisible())
+        self.assertFalse(w.library.isVisible())
+        QTest.keyClick(w,Qt.Key_Delete)
+        self.assertTrue(all((self.root/f'Band - {x}.wav').exists() for x in 'ABC'))
+        w.load([self.root])
+        self.wait(lambda:not w.tasks)
+        self.assertEqual(len(w.rows),3)
+        self.assertEqual(w.drafts[2].manual,[[2,7]])
+
+    def test_delete_during_analysis(self):
+        for name in 'ABCDEF':
+            self.track(f'Band - {name}.wav')
+        w = Window(self.settings)
+        self.addCleanup(w.close)
+        w.show()
+        seen = []
+        def slow(path,**options):
+            seen.append(path.stem)
+            time.sleep(.2)
+            return process(path,**options)
+        with patch('radio.batch.process',slow), patch('radio.batch.WORKERS',1), \
+                patch('radio.gui.run',lambda *a,**k:run(*a,jobs=1,**k)):
+            w.load([self.root])
+            self.wait(lambda:w.busy=='analyze')
+            for row in (5,0):  # One is still waiting, the other is being analysed.
+                w.table.selectRow(row)
+                w.remove_track()
+            self.assertEqual(w.progress.maximum(),4)
+            self.wait(lambda:not w.tasks)
+        self.assertNotIn('Band - F',seen)
+        self.assertEqual([p.stem for p in w.paths],[f'Band - {x}' for x in 'BCDE'])
+        self.assertEqual(sorted(w.rows),[0,1,2,3])
+        for i,p in enumerate(w.paths):
+            self.assertEqual(Path(w.rows[i]['source']),p)
+            self.assertEqual(w.table.item(i,0).text(),p.stem)
+        w.load([self.root])
+        self.wait(lambda:w.busy=='analyze')
+        while w.paths:
+            w.remove_track() if w.table.currentRow()>=0 else w.table.selectRow(0)
+        self.wait(lambda:not w.tasks)
+        self.assertFalse(w.rows or w.busy)
+        self.assertGreater(w.progress.maximum(),0)
+        self.assertTrue(w.empty.isVisible())
 
     def test_failed_search_keeps_the_queue(self):
         self.track('Band - A.wav')

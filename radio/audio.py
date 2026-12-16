@@ -220,16 +220,23 @@ def tag(path, tags, picture):
     data.save(path, v2_version=3)
 
 
-def fades(segments, active_end, decay_end, active_start=0):
-    length = sum(b-a for a,b in segments)
-    fade_in = .04 if segments[0][0] > active_start+.001 else .008
-    end = segments[-1][1]
-    if end >= active_end-.001:
+def fades(segments, report):
+    """Fade outside the phrases: in up to the first line, out from the last one."""
+    (a,b), = segments
+    length = b-a
+    lines = [s['start'] for s in report['sections']]
+    if a <= report['active_start']+.001:
+        fade_in = .008
+    else:
+        ahead = min((t-a for t in lines if t > a-.05),default=9)
+        fade_in = max(.04,ahead) if ahead <= 2 else .04
+    if b >= report['active_end']-.001:
         fade_out = .12
-    elif abs(end-decay_end) < .001:
+    elif abs(b-report['decay_end']) < .001:
         fade_out = 1.2
     else:
-        fade_out = 2.2
+        behind = min((b-t for t in lines if t < b+.05),default=9)
+        fade_out = max(.12,behind) if behind <= 2 else 2.2
     return dict(in_seconds=min(length*.15,fade_in), out_seconds=min(length*.15,fade_out))
 
 

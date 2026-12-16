@@ -3,16 +3,17 @@ import hashlib
 import json
 
 from .batch import validate
-from .analysis import in_breakdown
+from .analysis import LEAD, TAIL, in_breakdown
 
 
 def points(report,side):
-    markers = {0.,report['duration']}
-    for row in report['structure'] + report['sections']:
-        markers.update((row['start'],row['end']))
+    """Phrase lines with room for the fade outside the phrase, and the track's own edges."""
+    first,last = report['active_start'],report['active_end']
+    lines = [s['start'] for s in report['sections'][1:]]
     if side==0:
-        markers = {t for t in markers if not in_breakdown(t,report['structure'])}
-    return sorted(markers)
+        return sorted({0.,first,*(max(first,t-LEAD) for t in lines
+                                  if not in_breakdown(t,report['structure']))})
+    return sorted({report['duration'],report['decay_end'],last,*(min(last,t+TAIL) for t in lines)})
 
 
 def moved(spans, edge, seconds, duration, markers=()):

@@ -189,7 +189,7 @@ def process(path, output=None, target=210, choice=1, segments=None,
         coverage = round(sum(any(a <= (s['start']+s['end'])/2 <= b for a,b in segments)
                              for s in peaks)/len(peaks),3)
     length = validate(segments, report['duration'])
-    report['fades'] = fades(segments,report['active_end'],report['decay_end'],report['active_start'])
+    report['fades'] = fades(segments,report)
     report.update(key=key, source=str(path), tags=tags, segments=segments, coverage=coverage,
                   manual=options['manual'] is not None,trim_only=trim_only,
                   length=round(length,3), cached=False, version=VERSION,
@@ -261,9 +261,9 @@ def process(path, output=None, target=210, choice=1, segments=None,
     return report
 
 
-def run(paths, jobs=WORKERS, stop=None, root=None, per_file=None, **options):
+def run(paths, jobs=WORKERS, stop=None, root=None, per_file=None, wanted=None, **options):
     def one(path):
-        if stop and stop.is_set():
+        if stop and stop.is_set() or wanted and not wanted(path):
             return None
         try:
             opts = options.copy()
