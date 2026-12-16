@@ -1,3 +1,4 @@
+from collections import Counter
 import math
 import os
 from pathlib import Path
@@ -13,7 +14,8 @@ from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QLabel, QPushButton, QHBoxLayout,
     QVBoxLayout, QFileDialog, QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
     QComboBox, QProgressBar, QMessageBox, QFrame, QCheckBox, QSizePolicy, QStyle,
-    QStyledItemDelegate, QDialog, QLineEdit, QListWidget, QListWidgetItem, QMenu)
+    QStyledItemDelegate, QDialog, QLineEdit, QListWidget, QListWidgetItem, QMenu,
+    QTabBar)
 
 from . import VERSION
 from .audio import FORMATS, ffmpeg, fades, render
@@ -85,6 +87,14 @@ QListWidget { padding:4px; }
 QListWidget::item { padding:0 8px; border-radius:4px; }
 QListWidget::item:selected { background:%(RAISED)s; color:%(TEXT)s; }
 QListWidget QLineEdit { padding:0 6px; min-height:0; border-radius:4px; }
+QTabBar { background:transparent; }
+QTabBar::tab { background:transparent; color:%(DIM)s; border-radius:9px; padding:6px 12px; margin-right:4px; }
+QTabBar::scroller { width:56px; }
+QTabBar QToolButton { background:%(RAISED)s; border:2px solid %(BASE)s; border-radius:8px; }
+QTabBar::tab:hover { color:%(TEXT)s; }
+QTabBar::tab:selected { background:%(RAISED)s; color:%(TEXT)s; }
+QLabel#drop { font-family:"Bahnschrift","Segoe UI"; font-size:28px; font-weight:600;
+    background:rgba(10,21,23,225); border:2px solid %(MINT)s; border-radius:14px; }
 QTableWidget { background:%(BASE)s; border:none; outline:none; selection-background-color:%(RAISED)s; }
 QTableWidget::item { padding:0 12px; border:none; }
 QHeaderView, QHeaderView::section { background:%(BASE)s; }
@@ -607,6 +617,9 @@ class Window(QMainWindow):
         self.stop = threading.Event()
         self.busy = False
         self.queued = False
+        self.where = {}  # The category id of each track in the list.
+        self.filter = None  # The only category on view, None for the whole list.
+        self.scope = None  # The filter at the moment the export was queued.
         self.closing = False
         self.staged_update = None
         self.quitting = threading.Event()
@@ -763,8 +776,9 @@ class Window(QMainWindow):
         controls = QHBoxLayout()
         controls.setContentsMargins(9,0,0,0)
         controls.setSpacing(10)
-        self.all_tracks = QCheckBox('Все')
-        self.all_tracks.setToolTip('Отметить все треки или снять отметки')
+        self.all_tracks = QCheckBox()
+        self.all_tracks.setAccessibleName('Отметить все')
+        self.all_tracks.setToolTip('Отметить всё или снять отметки')
         self.all_tracks.clicked.connect(self.select_all_tracks)
         controls.addWidget(self.all_tracks)
         self.count = label('','heading')
@@ -790,6 +804,13 @@ class Window(QMainWindow):
         self.go = button('Сделать радио',lambda:self.start_batch(),'primary')
         controls.addWidget(self.go)
         shelf.addLayout(controls)
+        self.tabs = QTabBar()
+        self.tabs.setDrawBase(False)
+        self.tabs.setExpanding(False)
+        self.tabs.setFocusPolicy(Qt.NoFocus)
+        self.tabs.setElideMode(Qt.ElideNone)  # Scroll instead of squeezing the names.
+        self.tabs.currentChanged.connect(self.choose_filter)
+        shelf.addWidget(self.tabs)
         self.table = Tracks(0,6)
         self.table.setHorizontalHeaderLabels(['Трек','BPM','Исходник','Радио','Статус','Категория'])
         header = self.table.horizontalHeader()
@@ -825,6 +846,11 @@ class Window(QMainWindow):
         foot.addWidget(self.status,1)
         foot.addWidget(label('MP3 320 кбит/с, папка Radio рядом с оригиналом'))
         body.addLayout(foot)
+        self.drop = label('','drop')
+        self.drop.setParent(main)
+        self.drop.setAlignment(Qt.AlignCenter)
+        self.drop.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.drop.hide()
         self.setMinimumSize(1040,640)
         self.restore_size()
         main.setFocus()
@@ -920,10 +946,19 @@ class Window(QMainWindow):
             self.close()
 
     def dragEnterEvent(self, e):
-        if e.mimeData().hasUrls() and not self.busy:
+        paths = [Path(u.toLocalFile()) for u in e.mimeData().urls() if u.isLocalFile()]
+        if not self.busy and any(p.suffix.lower() in FORMATS or p.is_dir() for p in paths):
             e.acceptProposedAction()
+            self.drop.setText('Заменить список' if self.paths else 'Открыть')
+            self.drop.setGeometry(self.centralWidget().rect().adjusted(10,10,-10,-10))
+            self.drop.raise_()
+            self.drop.show()
+
+    def dragLeaveEvent(self,e):
+        self.drop.hide()
 
     def dropEvent(self,e):
+        self.drop.hide()
         if not self.busy:
             self.load([u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()])
 
@@ -978,6 +1013,7 @@ class Window(QMainWindow):
         self.drafts.clear()
         self.paths = paths
         self.included = set(range(len(paths)))
+        self.filter = None
         self.index = {p:i for i,p in enumerate(paths)}
         self.table.setRowCount(0)
         self.table.setRowCount(len(paths))
@@ -1000,14 +1036,56 @@ class Window(QMainWindow):
 
     def category(self,path):
         """The folder inside Radio, empty for Radio itself."""
-        return self.categories.get(categories.assigned(self.settings,path,self.categories),'')
+        return self.categories.get(self.where[path],'')
+
+    def members(self,key):
+        """The rows of a category, or all of them."""
+        return [i for i,p in enumerate(self.paths) if key is None or self.where[p]==key]
+
+    def choose_filter(self,tab):
+        self.filter = self.tabs.tabData(tab)
+        self.show_filtered()
+        self.update_selection()
+
+    def show_tabs(self):
+        """A tab for each category in use. One group needs no tabs."""
+        counts = Counter(self.where.values())
+        if len(counts)<2 or self.filter not in counts:
+            self.filter = None
+        marks = dots(self.categories)
+        self.tabs.blockSignals(True)
+        while self.tabs.count():
+            self.tabs.removeTab(0)
+        for key,name in [(None,'Все'),('','Radio'),*self.categories.items()]:
+            count = len(self.paths) if key is None else counts[key]
+            if count:
+                short = self.tabs.fontMetrics().elidedText(name,Qt.ElideRight,150)
+                tab = self.tabs.addTab(marks.get(key,QIcon()),short.replace('&','&&')+f'  {count}')
+                self.tabs.setTabData(tab,key)
+                self.tabs.setTabToolTip(tab,name)
+                if key==self.filter:
+                    self.tabs.setCurrentIndex(tab)
+        self.tabs.blockSignals(False)
+        self.tabs.setVisible(len(counts)>1)
+        self.show_filtered()
+
+    def show_filtered(self):
+        rows = self.members(self.filter)
+        shown = set(rows)
+        for i in range(len(self.paths)):
+            self.table.setRowHidden(i,i not in shown)
+        row = self.table.currentRow()
+        if rows and row>=0 and row not in shown:
+            self.table.selectRow(next((i for i in rows if i>row),rows[-1]))
 
     def show_categories(self):
+        self.where = {p:categories.assigned(self.settings,p,self.categories) for p in self.paths}
         self.settle()
+        self.show_tabs()
         marks = dots(self.categories)
         for i,path in enumerate(self.paths):
-            key = categories.assigned(self.settings,path,self.categories)
-            name = self.categories.get(key,'')
+            key = self.where[path]
+            name = self.category(path)
             item = self.table.item(i,CATEGORY)
             item.setText(name or 'Radio')
             item.setIcon(marks[key])
@@ -1015,7 +1093,7 @@ class Window(QMainWindow):
             item.setToolTip(str(Path('Radio',name)))
             if i in self.rows:
                 self.refresh_row(i)
-        self.update_single()
+        self.update_selection()
 
     def settle(self):
         """Move the tracks exported in this window after their category."""
@@ -1043,15 +1121,16 @@ class Window(QMainWindow):
         return [key for key in dialog.added if key in self.categories]
 
     def chosen(self):
-        """The paths of the selected rows."""
-        rows = {x.row() for x in self.table.selectionModel().selectedRows()} or {self.table.currentRow()}
+        """The paths of the selected rows. A range may cover rows hidden by the filter."""
+        rows = {x.row() for x in self.table.selectionModel().selectedRows()}
+        rows = rows.intersection(self.members(self.filter)) or {self.table.currentRow()}
         return [self.paths[i] for i in sorted(rows) if i>=0]
 
     def category_menu(self):
         menu = Choices(self)
         marks = dots(self.categories)
         paths = self.chosen()
-        current = {categories.assigned(self.settings,p,self.categories) for p in paths}
+        current = {self.where[p] for p in paths}
         for n,(key,name) in enumerate([('','Radio'),*self.categories.items()]):
             action = menu.addAction(name.replace('&','&&')+(f'\t{n}' if n<10 else ''))
             action.setIcon(marks[key])
@@ -1073,10 +1152,23 @@ class Window(QMainWindow):
         menu.deleteLater()
 
     def digit(self,n):
-        """The number shown in the menu sorts the selected tracks without opening it."""
+        """The number shown in the menu sorts the selected tracks and goes on to the next one."""
         keys = ['',*self.categories]
-        if self.paths and n<len(keys) and self.busy not in ('export','search'):
-            self.set_category(self.chosen(),keys[n])
+        chosen = self.chosen()
+        if not chosen or n>=len(keys) or self.busy in ('export','search'):
+            return
+        last = self.index[chosen[-1]]
+        row = next((i for i in self.members(self.filter) if i>last),None)
+        playing = self.rendering or self.pending_play is not None or self.player.isPlaying()
+        result = self.rendering or self.playing_edit is not None
+        self.set_category(chosen,keys[n])
+        if row is None:
+            return
+        self.stop_sound()
+        self.table.selectRow(row)
+        if playing and 'segments' in self.current():
+            # Keep listening in the same way: to the result or to the original.
+            self.listen_edit() if result else self.toggle()
 
     def new_category(self,paths):
         added = self.edit_categories()
@@ -1118,7 +1210,10 @@ class Window(QMainWindow):
         self.table.blockSignals(True)
         for row in reversed(rows):
             self.table.removeRow(row)
-        self.table.selectRow(min(rows[0],len(self.paths)-1))
+        self.where = {p:self.where[p] for p in self.paths}
+        self.show_tabs()
+        left = self.members(self.filter)
+        self.table.selectRow(next((i for i in left if i>=rows[0]),left[-1] if left else -1))
         self.table.blockSignals(False)
         self.detail()
         self.update_selection()
@@ -1148,21 +1243,27 @@ class Window(QMainWindow):
         self.update_selection()
 
     def select_all_tracks(self,checked):
-        self.included = set(range(len(self.paths))) if checked else set()
-        for i in range(len(self.paths)):
+        rows = self.members(self.filter)
+        self.included = self.included.union(rows) if checked else self.included.difference(rows)
+        for i in rows:
             self.table.item(i,0).setCheckState(Qt.Checked if checked else Qt.Unchecked)
         self.update_selection()
 
     def update_selection(self):
-        count = len(self.included)
-        self.count.setText(f'Выбрано {count} из {len(self.paths)}')
-        self.all_tracks.setChecked(bool(count) and count==len(self.paths))
-        if self.busy!='export':
-            if not count:
-                self.queued = False
-                self.go.setText('Сделать радио')
-            self.go.setEnabled(bool(count) and self.busy!='search')
+        rows = self.members(self.filter)
+        count = len(self.included.intersection(rows))
+        self.count.setText(f'Выбрано {count} из {len(rows)}')
+        self.all_tracks.setChecked(bool(count) and count==len(rows))
+        if self.queued and not self.included.intersection(self.members(self.scope)):
+            self.queued = False
+            self.go.setText('Сделать радио')
+        self.update_go()
         self.update_single()
+
+    def update_go(self):
+        ready = self.busy=='export' or self.queued or not self.included.isdisjoint(self.members(self.filter))
+        stopping = self.busy and self.stop.is_set()
+        self.go.setEnabled(bool(ready and not stopping and self.busy!='search'))
 
     def update_single(self):
         r = self.current()
@@ -1187,12 +1288,14 @@ class Window(QMainWindow):
                 item.setFlags(flags & ~Qt.ItemIsUserCheckable if mode=='export'
                               else flags | Qt.ItemIsUserCheckable)
         self.busy = mode
+        if mode:
+            self.stop.clear()
         for widget in (self.open_file,self.open_dir,self.home_button,self.trim):
             widget.setEnabled(not mode)
         self.all_tracks.setEnabled(mode not in ('export','search'))
         self.sort_button.setEnabled(mode not in ('export','search'))
         self.target.setEnabled(not mode and not self.trim.isChecked())
-        self.go.setEnabled(bool(self.included) and mode!='search')
+        self.update_go()
         self.go.setText('Остановить' if mode=='export' else 'Сделать радио')
         self.wave.editable = mode not in ('export','search') and not self.trim.isChecked()
         self.update_single()
@@ -1235,9 +1338,10 @@ class Window(QMainWindow):
                 self.detail()
             self.start_work([p for i,p in enumerate(self.paths) if i not in self.rows],True)
 
-    def start_batch(self, single=False):
+    def start_batch(self, single=False, queued=False):
         if self.busy=='analyze':
             self.queued = not self.queued
+            self.scope = self.filter
             self.go.setText('Отменить экспорт' if self.queued else 'Сделать радио')
             return
         if self.busy:
@@ -1245,7 +1349,7 @@ class Window(QMainWindow):
             self.go.setEnabled(False)
             self.status.setText('Завершаю текущие треки…')
             return
-        indices = [self.table.currentRow()] if single else range(len(self.paths))
+        indices = [self.table.currentRow()] if single else self.members(self.scope if queued else self.filter)
         paths = [self.paths[i] for i in indices if i in self.included
                  and i in self.rows and 'segments' in self.rows[i]]
         if not paths:
@@ -1256,7 +1360,6 @@ class Window(QMainWindow):
         self.start_work(paths,False)
 
     def start_work(self, paths, preview):
-        self.stop.clear()
         target = self.target.currentData()
         trim_only = self.trim.isChecked()
         self.progress.setRange(0,len(paths))
@@ -1290,7 +1393,7 @@ class Window(QMainWindow):
             self.status.setText(', '.join(filter(None,notes)))
             if preview and self.queued and not self.stop.is_set() and not self.closing:
                 self.queued = False
-                self.start_batch()
+                self.start_batch(queued=True)
         self.task(lambda:run(paths,stop=self.stop,preview=preview,target=target,
                              trim_only=trim_only,per_file=overrides,
                              wanted=lambda p:p in self.index),self.received,done)

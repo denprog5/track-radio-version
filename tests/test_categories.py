@@ -3,9 +3,10 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from PySide6.QtCore import QSettings,Qt
+from PySide6.QtCore import QMimeData,QPointF,QSettings,Qt,QUrl
+from PySide6.QtGui import QDropEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -234,18 +235,22 @@ class Categories(unittest.TestCase):
         QTest.keyClick(table,Qt.Key_1)
         QTest.keyClick(table,Qt.Key_9)
         self.assertEqual(shown(),['Поп','Поп','Поп','Рок'])
+        self.assertEqual(w.chosen(),[w.paths[3]])  # There is nothing after the last one.
         click(1,1)
         QTest.keyClick(table,Qt.Key_0)
         self.assertEqual(shown(),['Поп','Radio','Поп','Рок'])
+        self.assertEqual(w.title.text(),'Band - C')  # On to the next track.
+        click(1,1)
         menu = w.category_menu()
         menu.show()
         QTest.keyClick(menu,Qt.Key_1)
         self.assertFalse(menu.isVisible())
         self.assertEqual(shown()[1],'Рок')
         w.activateWindow()
-        QTest.keyClick(table,Qt.Key_0)
+        QTest.keyClick(table,Qt.Key_Up)
+        self.assertEqual(w.title.text(),'Band - A')
         QTest.keyClick(table,Qt.Key_Down)
-        self.assertEqual(w.title.text(),'Band - C')
+        QTest.keyClick(table,Qt.Key_0)
         w.table.item(3,0).setCheckState(Qt.Unchecked)
         click(0,1)
         click(2,1,Qt.ControlModifier)
@@ -255,3 +260,124 @@ class Categories(unittest.TestCase):
         self.assertEqual(w.included,{0})
         self.assertEqual(sorted(w.rows),[0,1])
         self.assertEqual(Path(w.rows[1]['source']),w.paths[1])
+
+    def tab(self,w,name):
+        found = [i for i in range(w.tabs.count()) if w.tabs.tabText(i).split('  ')[0]==name]
+        w.tabs.setCurrentIndex(found[0])
+
+    def labels(self,w):
+        return [w.tabs.tabText(i) for i in range(w.tabs.count())] if w.tabs.isVisible() else []
+
+    def test_filter_limits_everything_to_one_category(self):
+        for name in 'ABCDE':
+            self.track(f'Band - {name}.wav')
+        categories.save(self.settings,{'a':'Рок','b':'Поп'})
+        w = self.open()
+        self.assertEqual(self.labels(w),[])
+        w.set_category([w.paths[1],w.paths[3]],'a')
+        self.assertEqual(self.labels(w),['Все  5','Radio  3','Рок  2'])
+        seen = lambda:[p.stem[-1] for i,p in enumerate(w.paths) if not w.table.isRowHidden(i)]
+        self.tab(w,'Рок')
+        self.assertEqual(seen(),['B','D'])
+        self.assertEqual(w.title.text(),'Band - B')  # A hidden track does not stay open.
+        self.assertEqual(w.count.text(),'Выбрано 2 из 2')
+        w.all_tracks.click()
+        self.assertEqual(w.included,{0,2,4})
+        self.assertFalse(w.go.isEnabled())
+        w.all_tracks.click()
+        w.go.click()
+        self.assertTrue(w.go.isEnabled())
+        self.wait(w)
+        self.assertEqual(self.files(),['Рок/Band - B.mp3','Рок/Band - D.mp3'])
+        # Hidden rows inside a range are left alone.
+        w.table.selectAll()
+        self.assertEqual(w.chosen(),[w.paths[1],w.paths[3]])
+        w.remove_track()
+        self.assertEqual(seen(),['A','C','E'])  # The empty category gives way to the whole list.
+        self.assertEqual(self.labels(w),[])
+        self.assertEqual(sorted(w.rows),[0,1,2])
+        # Sorting a filtered list takes the tracks away one by one.
+        w.set_category([w.paths[0]],'b')
+        self.tab(w,'Radio')
+        self.assertEqual(w.title.text(),'Band - C')
+        QTest.keyClick(w.table,Qt.Key_1)
+        self.assertEqual((seen(),w.title.text()),(['E'],'Band - E'))
+        QTest.keyClick(w.table,Qt.Key_1)
+        self.assertEqual(seen(),['A','C','E'])
+        self.assertEqual(self.labels(w),['Все  3','Рок  2','Поп  1'])
+
+    def test_queued_export_keeps_its_filter(self):
+        for name in 'AB':
+            self.track(f'Band - {name}.wav')
+        categories.save(self.settings,{'a':'Рок'})
+        w = self.open()
+        w.set_category([w.paths[1]],'a')
+        self.tab(w,'Рок')
+        w.reanalyze()
+        w.go.click()
+        self.tab(w,'Все')
+        self.assertEqual(w.go.text(),'Отменить экспорт')
+        self.wait(w)
+        self.assertEqual(self.files(),['Рок/Band - B.mp3'])
+        w.reanalyze()
+        w.go.click()
+        self.tab(w,'Рок')
+        w.table.item(1,0).setCheckState(Qt.Unchecked)
+        self.assertTrue(w.queued and w.go.isEnabled())
+        self.wait(w)
+        self.assertEqual(self.files(),['Band - A.mp3','Рок/Band - B.mp3'])
+
+    def test_next_track_keeps_playing(self):
+        for name in 'ABC':
+            self.track(f'Band - {name}.wav')
+        categories.save(self.settings,{'a':'Рок'})
+        w = self.open()
+        w.audio.setMuted(True)
+        def playing(source):
+            deadline = time.monotonic()+8
+            while not (w.player.isPlaying() and source(w.player.source().toLocalFile())):
+                self.assertLess(time.monotonic(),deadline)
+                self.app.processEvents()
+                time.sleep(.01)
+        w.play.click()
+        playing(lambda p:p.endswith('A.wav'))
+        QTest.keyClick(w.table,Qt.Key_1)
+        playing(lambda p:p.endswith('B.wav'))
+        w.preview.click()
+        playing(lambda p:p.endswith('.mp3'))
+        QTest.keyClick(w.table,Qt.Key_1)
+        playing(lambda p:p.endswith('.mp3'))
+        self.assertEqual(w.title.text(),'Band - C')
+        self.assertIsNotNone(w.playing_edit)
+        w.stop_sound()
+        w.table.selectRow(0)
+        QTest.keyClick(w.table,Qt.Key_0)
+        self.assertEqual(w.title.text(),'Band - B')
+        self.assertFalse(w.player.isPlaying() or w.rendering)
+        self.wait(w)
+
+    def test_drop_shows_what_will_happen(self):
+        path = self.track('Band - A.wav')
+        cover = self.root/'cover.jpg'
+        cover.write_bytes(b'x')
+        w = Window(self.settings)
+        self.addCleanup(w.close)
+        w.show()
+        def drag(*paths):
+            data = QMimeData()
+            data.setUrls([QUrl.fromLocalFile(str(p)) for p in paths])
+            event = Mock(mimeData=lambda:data)
+            w.dragEnterEvent(event)
+            return event.acceptProposedAction.called,w.drop.isVisible(),data
+        self.assertEqual(drag(cover)[:2],(False,False))
+        self.assertEqual(drag(cover,path)[:2],(True,True))
+        self.assertEqual(w.drop.text(),'Открыть')
+        w.dragLeaveEvent(None)
+        self.assertFalse(w.drop.isVisible())
+        data = drag(self.root)[2]
+        w.dropEvent(QDropEvent(QPointF(50,50),Qt.CopyAction,data,Qt.LeftButton,Qt.NoModifier))
+        self.assertFalse(w.drop.isVisible())
+        self.wait(w)
+        self.assertEqual(w.paths,[path])
+        drag(path)
+        self.assertEqual(w.drop.text(),'Заменить список')
