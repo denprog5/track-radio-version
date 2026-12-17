@@ -88,10 +88,21 @@ _REMIX = re.compile(r'(?i)\b(?:remix|re-mix|rmx)\b')
 _GROUP = re.compile(r'\([^()]*\)|\[[^\[\]]*\]')
 _SHOW_SUFFIX = re.compile(r'\s*\|\|[^|]*\|\|\s*\d+\s*$')
 _CUE = re.compile(r'^(?:\d{1,2}:)?\d{1,2}:[0-5]\d\s+')
-_FILE_CUE = r'\d{1,2}[ .:][0-5]\d\s+'
+# Guests type the cue by hand: 00-22, 01.37, 00_25, 00 46, [00:22], "0. 01", 00'15 -
+_MARK = r'(?:[\W_]|ː)'
+_FILE_END = r'(?:\s*[\])]\s*|\s*[-–—_|]\s+|[\s_]+)'  # "BOg, 19 26, Diana Miro" lists artists.
+_CUE_END = rf'(?:{_FILE_END}|[.,:;]\s+)'
+# Next to a show's suffix any mark makes a cue.
+_SHOW_CUE = re.compile(
+    rf'^[\[(]?(?:\d{{1,2}}:\d{{1,2}}:|0\d?{_MARK}{{1,3}}|\d{{1,2}}{_MARK})[0-5]\d{_CUE_END}'
+)
+# Without it a band may be called 3-11 Porter and "01 50 Cent" may be a numbered track.
+_PLAIN_CUE = re.compile(rf'^[\[(]?(?:\d{{1,2}}:\d{{1,2}}:|\d{{1,2}}:|0\d?(?:[^\w\s]|[_ː]))[0-5]\d{_CUE_END}')
+_FILE_CUE = rf'[\[(]?(?:\d{{1,2}}[ .:_-]|0\d?{_MARK})[0-5]\d{_FILE_END}'
+_BARE_CUE = rf'[\[(]?(?:\d{{1,2}}[ .:_]|0\d?{_MARK})[0-5]\d{_FILE_END}'
 _SHOW_PREFIX = re.compile(
     rf'^(?:(?:\S+\s+){{1,4}}?\d{{1,3}}\.\s+(?:{_FILE_CUE})?|'
-    rf'(?:\S+\s+){{1,4}}?{_FILE_CUE}|{_FILE_CUE}|\d{{1,3}}\.\s+)'
+    rf'(?:\S+\s+){{1,4}}?{_FILE_CUE}|{_BARE_CUE}|\d{{1,3}}\.\s+)'
 )
 
 
@@ -104,11 +115,12 @@ def track_identity(stem, tags):
         parts[0] = _SHOW_PREFIX.sub('',parts[0],count=1).strip()
     tagged = tags.get('title','')
     title = _SHOW_SUFFIX.sub('',tagged).strip()
-    artist = _CUE.sub('',tags.get('artist','')).strip()
+    cue = _SHOW_CUE if _SHOW_SUFFIX.search(tagged) else _PLAIN_CUE
+    artist = cue.sub('',tags.get('artist','')).strip()
     # Some tools put the entire display string into TIT2.
     if title != tagged or _CUE.match(title):
+        pair = re.split(r'\s+[-–—]\s+',cue.sub('',title),maxsplit=1)
         title = _CUE.sub('',title)
-        pair = re.split(r'\s+[-–—]\s+',title,maxsplit=1)
         if len(pair)==2 and (not artist or artist.casefold()==pair[0].casefold()):
             artist,title = pair
     if not artist and len(parts)==2:
